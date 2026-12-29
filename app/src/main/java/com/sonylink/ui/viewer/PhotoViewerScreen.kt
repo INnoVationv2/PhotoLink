@@ -3,14 +3,17 @@ package com.sonylink.ui.viewer
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,13 +51,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,34 +75,89 @@ import com.sonylink.core.model.FavoriteQuality
 import com.sonylink.core.model.OriginalStatus
 import com.sonylink.core.model.PhotoItem
 import com.sonylink.core.model.TransportType
-import com.sonylink.ui.MainTab
 import com.sonylink.ui.MainViewModel
+import com.sonylink.ui.ViewerSource
 import com.sonylink.ui.album.BoxedMonoRow
 import com.sonylink.ui.album.SlateBoxedList
 import com.sonylink.ui.theme.SlateColors
 import com.sonylink.ui.theme.SlateDeleteConfirmDialog
 import com.sonylink.ui.theme.horizontalSafeCutoutPadding
 import com.sonylink.ui.theme.slateClickable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun PhotoViewerScreen(
-    sourceTab: MainTab,
+    viewerSource: ViewerSource,
     photos: List<PhotoItem>,
     initialPhotoId: String,
     doubleTapZoomScale: Float,
     onBack: () -> Unit,
+    onAutoLoadOriginal: (PhotoItem) -> Unit,
     onLoadOriginal: (PhotoItem) -> Unit,
     onToggleFavorite: (PhotoItem) -> Unit,
+    onRestorePhoto: (PhotoItem) -> Unit,
     onSaveToGallery: (PhotoItem) -> Unit,
-    onDeletePhoto: (PhotoItem) -> Unit
+    onDeletePhoto: (PhotoItem) -> Unit,
+    onPermanentDeletePhoto: (PhotoItem) -> Unit
 ) {
-    var showExifDrawer by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var sheetHeightPx by remember { mutableFloatStateOf(0f) }
+    val exifRevealPx = remember { Animatable(0f) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
+    val openProgress = if (sheetHeightPx > 0f) {
+        (exifRevealPx.value / sheetHeightPx).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val isExifOpen = openProgress > 0.02f
+
+    fun dragExifBy(deltaUpPx: Float) {
+        if (sheetHeightPx <= 0f) return
+        val next = ViewerPhysics.applyDragDelta(exifRevealPx.value, deltaUpPx, sheetHeightPx)
+        scope.launch { exifRevealPx.snapTo(next) }
+    }
+
+    fun settleExifSheet(upwardVelocityPxPerSec: Float) {
+        if (sheetHeightPx <= 0f) return
+        val shouldOpen = ViewerPhysics.shouldSnapExifOpen(
+            currentRevealPx = exifRevealPx.value,
+            sheetHeightPx = sheetHeightPx,
+            upwardVelocityPxPerSec = upwardVelocityPxPerSec
+        )
+        val target = if (shouldOpen) sheetHeightPx else 0f
+        scope.launch {
+            exifRevealPx.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                initialVelocity = upwardVelocityPxPerSec
+            )
+        }
+    }
+
+    fun animateExifOpen(open: Boolean) {
+        if (sheetHeightPx <= 0f) return
+        val target = if (open) sheetHeightPx else 0f
+        scope.launch {
+            exifRevealPx.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
     BackHandler {
-        if (showExifDrawer) {
-            showExifDrawer = false
+        if (isExifOpen) {
+            animateExifOpen(false)
         } else {
             onBack()
         }
@@ -114,7 +181,7 @@ fun PhotoViewerScreen(
 
     // Switch to pure neutral #000000 black in immersive mode for zero color-bias calibration
     val backdropColor by animateColorAsState(
-        targetValue = if (immersiveMode && !showExifDrawer) SlateColors.PureBlack else SlateColors.BgDeep,
+        targetValue = if (immersiveMode && !isExifOpen) SlateColors.PureBlack else SlateColors.BgDeep,
         animationSpec = tween(durationMillis = 150),
         label = "viewerBackdrop"
     )
@@ -122,36 +189,55 @@ fun PhotoViewerScreen(
     val currentIndex = pagerState.currentPage.coerceIn(0, photos.lastIndex)
     val currentPhoto = photos[currentIndex]
 
+    // Auto-load full-resolution JPEG in USB MTP mode upon opening or settling on a swiped photo.
+    // Guarded by autoTriggeredIds so a failed transfer never loops infinitely.
+    val autoTriggeredIds = remember { mutableSetOf<String>() }
+    LaunchedEffect(currentPhoto.id, pagerState.isScrollInProgress) {
+        if (pagerState.isScrollInProgress) return@LaunchedEffect
+        if (ViewerPhysics.shouldAutoLoadOriginal(currentPhoto, autoTriggeredIds)) {
+            if (currentPhoto.id != initialPhotoId) {
+                delay(80L)
+            }
+            autoTriggeredIds.add(currentPhoto.id)
+            onAutoLoadOriginal(currentPhoto)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(backdropColor)
     ) {
+        // Photo lifts smoothly upward in sync with the EXIF sheet reveal like native Android Gallery
         HorizontalPager(
             state = pagerState,
             key = { page -> photos[page].id },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    translationY = -openProgress * (sheetHeightPx * 0.40f)
+                },
             beyondViewportPageCount = 1
         ) { page ->
             val item = photos[page]
             TiledHighResImage(
+                photoId = item.id,
                 imagePath = item.bestDisplayPath,
                 doubleTapZoomScale = doubleTapZoomScale,
+                isExifSheetOpen = isExifOpen,
                 onSingleTap = {
-                    if (showExifDrawer) {
-                        showExifDrawer = false
+                    if (isExifOpen) {
+                        animateExifOpen(false)
                     } else {
                         immersiveMode = !immersiveMode
                     }
                 },
-                onSwipeUp = {
-                    immersiveMode = false
-                    showExifDrawer = true
+                onVerticalDragDelta = { deltaUp ->
+                    if (deltaUp > 0f) immersiveMode = false
+                    dragExifBy(deltaUp)
                 },
-                onSwipeDown = {
-                    if (showExifDrawer) {
-                        showExifDrawer = false
-                    }
+                onVerticalDragEnd = { velocityUp ->
+                    settleExifSheet(velocityUp)
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -215,8 +301,23 @@ fun PhotoViewerScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = SlateColors.TextStrong,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
+
+                        if (viewerSource == ViewerSource.ALBUM_DELETED) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "已删除",
+                                fontSize = 10.sp,
+                                color = SlateColors.TextMuted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(SlateColors.SurfaceChip)
+                                    .border(1.dp, SlateColors.BorderSubtle, RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
 
                     Row(
@@ -239,17 +340,17 @@ fun PhotoViewerScreen(
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
-                                .slateClickable { showExifDrawer = !showExifDrawer },
+                                .slateClickable { animateExifOpen(!isExifOpen) },
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(if (showExifDrawer) SlateColors.SurfaceSelected else SlateColors.SurfaceChip)
+                                    .background(if (isExifOpen) SlateColors.SurfaceSelected else SlateColors.SurfaceChip)
                                     .border(
                                         width = 1.dp,
-                                        color = if (showExifDrawer) SlateColors.BorderAccentMuted else SlateColors.BorderSubtle,
+                                        color = if (isExifOpen) SlateColors.BorderAccentMuted else SlateColors.BorderSubtle,
                                         shape = CircleShape
                                     ),
                                 contentAlignment = Alignment.Center
@@ -257,7 +358,7 @@ fun PhotoViewerScreen(
                                 Icon(
                                     imageVector = Icons.Outlined.Info,
                                     contentDescription = "拍摄参数",
-                                    tint = if (showExifDrawer) SlateColors.Accent else SlateColors.TextMuted,
+                                    tint = if (isExifOpen) SlateColors.Accent else SlateColors.TextMuted,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -268,37 +369,38 @@ fun PhotoViewerScreen(
             }
         }
 
-        // Bottom floating action bar (hidden while EXIF drawer or immersive mode is active; also supports swipe-up)
+        // Bottom floating action bar fades and shifts smoothly as EXIF sheet is pulled up
         AnimatedVisibility(
-            visible = !immersiveMode && !showExifDrawer,
+            visible = !immersiveMode,
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(150)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            var barDragDy by remember { mutableFloatStateOf(0f) }
-
+            val barInteractive = openProgress < 0.4f
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .horizontalSafeCutoutPadding()
                     .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .graphicsLayer {
+                        alpha = (1f - openProgress * 2.4f).coerceIn(0f, 1f)
+                        translationY = openProgress * 28f
+                    }
                     .clip(RoundedCornerShape(8.dp))
                     .background(SlateColors.SurfaceBar.copy(alpha = 0.94f))
                     .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(8.dp))
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { barDragDy = 0f },
-                            onVerticalDrag = { change, dragAmount ->
-                                barDragDy += dragAmount
-                                if (barDragDy < -40f) {
-                                    change.consume()
-                                    showExifDrawer = true
-                                    barDragDy = 0f
-                                }
-                            }
-                        )
-                    }
+                    .exifVerticalDrag(
+                        enabled = barInteractive,
+                        allowDragDown = false,
+                        onDeltaUp = { deltaUp ->
+                            if (deltaUp > 0f) immersiveMode = false
+                            dragExifBy(deltaUp)
+                        },
+                        onDragEnd = { velocityUp ->
+                            settleExifSheet(velocityUp)
+                        }
+                    )
             ) {
                 if (currentPhoto.originalStatus == OriginalStatus.DOWNLOADING) {
                     LinearProgressIndicator(
@@ -346,23 +448,36 @@ fun PhotoViewerScreen(
                         accentColor = if (origHighlight) SlateColors.Accent else SlateColors.TextMuted,
                         borderColor = if (origHighlight) SlateColors.BorderAccentMuted else SlateColors.BorderSubtle,
                         backgroundColor = if (origHighlight) SlateColors.SurfaceSelected else SlateColors.SurfaceChip,
-                        enabled = origClickable,
+                        enabled = barInteractive && origClickable,
                         onClick = { onLoadOriginal(currentPhoto) },
                         modifier = Modifier.weight(1.12f)
                     )
 
-                    val favLabel = if (currentPhoto.isFavorite) "已收藏" else "收藏"
+                    if (viewerSource == ViewerSource.ALBUM_DELETED) {
+                        ViewerActionButton(
+                            icon = Icons.Outlined.RestoreFromTrash,
+                            text = "恢复",
+                            accentColor = SlateColors.Accent,
+                            borderColor = SlateColors.BorderAccentMuted,
+                            backgroundColor = SlateColors.SurfaceSelected,
+                            enabled = barInteractive,
+                            onClick = { onRestorePhoto(currentPhoto) },
+                            modifier = Modifier.weight(0.96f)
+                        )
+                    } else {
+                        val favLabel = if (currentPhoto.isFavorite) "已收藏" else "收藏"
 
-                    ViewerActionButton(
-                        icon = if (currentPhoto.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                        text = favLabel,
-                        accentColor = if (currentPhoto.isFavorite) SlateColors.Heart else SlateColors.TextPrimary,
-                        borderColor = if (currentPhoto.isFavorite) SlateColors.Heart.copy(alpha = 0.55f) else SlateColors.BorderCard,
-                        backgroundColor = SlateColors.SurfaceChip,
-                        enabled = true,
-                        onClick = { onToggleFavorite(currentPhoto) },
-                        modifier = Modifier.weight(0.96f)
-                    )
+                        ViewerActionButton(
+                            icon = if (currentPhoto.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                            text = favLabel,
+                            accentColor = if (currentPhoto.isFavorite) SlateColors.Heart else SlateColors.TextPrimary,
+                            borderColor = if (currentPhoto.isFavorite) SlateColors.Heart.copy(alpha = 0.55f) else SlateColors.BorderCard,
+                            backgroundColor = SlateColors.SurfaceChip,
+                            enabled = barInteractive,
+                            onClick = { onToggleFavorite(currentPhoto) },
+                            modifier = Modifier.weight(0.96f)
+                        )
+                    }
 
                     ViewerActionButton(
                         icon = Icons.Outlined.Download,
@@ -370,69 +485,162 @@ fun PhotoViewerScreen(
                         accentColor = SlateColors.TextPrimary,
                         borderColor = SlateColors.BorderCard,
                         backgroundColor = SlateColors.SurfaceChip,
-                        enabled = true,
+                        enabled = barInteractive,
                         onClick = { onSaveToGallery(currentPhoto) },
                         modifier = Modifier.weight(0.88f)
                     )
 
                     // Destructive archetype: neutral chip surface, coral-tinted icon only (DESIGN.md §4.6)
+                    val isPermanent = viewerSource == ViewerSource.ALBUM_DELETED
                     ViewerActionButton(
                         icon = Icons.Outlined.DeleteOutline,
-                        text = "删除",
+                        text = if (isPermanent) "彻底删除" else "删除",
                         iconTint = SlateColors.Heart,
                         accentColor = SlateColors.TextPrimary,
                         borderColor = SlateColors.BorderCard,
                         backgroundColor = SlateColors.SurfaceChip,
-                        enabled = true,
-                        onClick = { showDeleteConfirm = true },
-                        modifier = Modifier.weight(0.88f)
+                        enabled = barInteractive,
+                        onClick = {
+                            if (viewerSource == ViewerSource.ALBUM) {
+                                onDeletePhoto(currentPhoto)
+                            } else {
+                                showDeleteConfirm = true
+                            }
+                        },
+                        modifier = Modifier.weight(if (isPermanent) 1.06f else 0.88f)
                     )
                 }
             }
         }
 
-        // Native Android Gallery-style Swipe-Up Shooting Parameters (EXIF) Sheet
-        AnimatedVisibility(
-            visible = showExifDrawer,
-            enter = slideInVertically(animationSpec = tween(200)) { it } + fadeIn(tween(150)),
-            exit = slideOutVertically(animationSpec = tween(180)) { it } + fadeOut(tween(150)),
-            modifier = Modifier.align(Alignment.BottomCenter)
-        ) {
-            SwipeUpExifSheet(
-                photo = currentPhoto,
-                onDismiss = { showExifDrawer = false }
-            )
-        }
+        // Always-composed, pre-measured EXIF sheet translated smoothly 1:1 with the finger
+        SwipeUpExifSheet(
+            photo = currentPhoto,
+            isInteractive = isExifOpen,
+            onVerticalDragDelta = { dragExifBy(it) },
+            onVerticalDragEnd = { settleExifSheet(it) },
+            onDismiss = { animateExifOpen(false) },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .onSizeChanged { size ->
+                    if (size.height > 0) {
+                        sheetHeightPx = size.height.toFloat()
+                    }
+                }
+                .graphicsLayer {
+                    translationY = if (sheetHeightPx > 0f) {
+                        sheetHeightPx - exifRevealPx.value
+                    } else {
+                        10_000f
+                    }
+                    alpha = if (sheetHeightPx > 0f && exifRevealPx.value > 0.5f) 1f else 0f
+                }
+        )
     }
 
     if (showDeleteConfirm) {
-        val isFav = sourceTab == MainTab.FAVORITES
+        val isFav = viewerSource == ViewerSource.FAVORITES
         SlateDeleteConfirmDialog(
-            title = if (isFav) "从收藏夹删除 ${currentPhoto.fileName}？" else "删除 ${currentPhoto.fileName}？",
+            title = if (isFav) "从收藏夹删除 ${currentPhoto.fileName}？" else "彻底删除 ${currentPhoto.fileName}？",
             description = if (isFav) {
                 "该照片将从本地离线收藏夹中移除"
             } else {
-                "该照片将从当前相册与本地缓存中移除（已单独收藏的副本不受影响）"
+                "将清除本地缓存并保留在黑名单中；若相机仍保留此文件，下次连接会直接归入「已删除」栏（已收藏副本不受影响）"
             },
-            confirmLabel = "删除",
+            confirmLabel = if (isFav) "删除" else "彻底删除",
             onConfirm = {
                 showDeleteConfirm = false
-                onDeletePhoto(currentPhoto)
+                if (isFav) {
+                    onDeletePhoto(currentPhoto)
+                } else {
+                    onPermanentDeletePhoto(currentPhoto)
+                }
             },
             onDismiss = { showDeleteConfirm = false }
         )
     }
 }
 
+/**
+ * Reusable 1:1 vertical drag tracker with VelocityTracker and system touchSlop
+ * shared by both the bottom action bar and the EXIF drawer itself.
+ */
+private fun Modifier.exifVerticalDrag(
+    enabled: Boolean,
+    allowDragDown: Boolean,
+    onDeltaUp: (Float) -> Unit,
+    onDragEnd: (Float) -> Unit
+): Modifier = composed {
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentAllowDragDown by rememberUpdatedState(allowDragDown)
+    val currentOnDeltaUp by rememberUpdatedState(onDeltaUp)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+
+    pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            if (!currentEnabled) return@awaitEachGesture
+
+            val velocityTracker = VelocityTracker()
+            velocityTracker.addPosition(down.uptimeMillis, down.position)
+            var totalDx = 0f
+            var totalDy = 0f
+            var lockedVertical = false
+            var cancelled = false
+
+            do {
+                val event = awaitPointerEvent()
+                val activeChange = event.changes.firstOrNull { it.pressed }
+                val pan = event.calculatePan()
+                if (activeChange != null) {
+                    velocityTracker.addPosition(activeChange.uptimeMillis, activeChange.position)
+                }
+
+                if (!lockedVertical && !cancelled) {
+                    totalDx += pan.x
+                    totalDy += pan.y
+                    val absX = abs(totalDx)
+                    val absY = abs(totalDy)
+                    if (absX > touchSlop && absX >= absY) {
+                        cancelled = true
+                    } else if (absY > touchSlop && absY > absX) {
+                        val draggingUp = totalDy < 0f
+                        if (draggingUp || currentAllowDragDown) {
+                            lockedVertical = true
+                            currentOnDeltaUp(-totalDy)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        } else {
+                            cancelled = true
+                        }
+                    }
+                } else if (lockedVertical) {
+                    if (pan.y != 0f) {
+                        currentOnDeltaUp(-pan.y)
+                    }
+                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                }
+            } while (event.changes.any { it.pressed })
+
+            if (lockedVertical) {
+                val velocityUp = -velocityTracker.calculateVelocity().y
+                currentOnDragEnd(velocityUp)
+            }
+        }
+    }
+}
+
 @Composable
 private fun SwipeUpExifSheet(
     photo: PhotoItem,
-    onDismiss: () -> Unit
+    isInteractive: Boolean,
+    onVerticalDragDelta: (Float) -> Unit,
+    onVerticalDragEnd: (Float) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var sheetDragDy by remember { mutableFloatStateOf(0f) }
-
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
             .background(SlateColors.SurfaceCard.copy(alpha = 0.97f))
@@ -441,19 +649,12 @@ private fun SwipeUpExifSheet(
                 color = SlateColors.BorderCard,
                 shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
             )
-            .pointerInput(Unit) {
-                detectVerticalDragGestures(
-                    onDragStart = { sheetDragDy = 0f },
-                    onVerticalDrag = { change, dragAmount ->
-                        sheetDragDy += dragAmount
-                        if (sheetDragDy > 42f) {
-                            change.consume()
-                            onDismiss()
-                            sheetDragDy = 0f
-                        }
-                    }
-                )
-            }
+            .exifVerticalDrag(
+                enabled = isInteractive,
+                allowDragDown = true,
+                onDeltaUp = onVerticalDragDelta,
+                onDragEnd = onVerticalDragEnd
+            )
             .navigationBarsPadding()
             .horizontalSafeCutoutPadding()
             .padding(horizontal = 18.dp)
@@ -500,7 +701,7 @@ private fun SwipeUpExifSheet(
                     .clip(CircleShape)
                     .background(SlateColors.SurfaceChip)
                     .border(1.dp, SlateColors.BorderSubtle, CircleShape)
-                    .slateClickable(onClick = onDismiss),
+                    .slateClickable(enabled = isInteractive, onClick = onDismiss),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(

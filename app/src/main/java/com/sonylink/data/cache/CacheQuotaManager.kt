@@ -10,7 +10,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Dual-zone storage manager:
@@ -94,13 +96,15 @@ class CacheQuotaManager(
     }
 
     /**
-     * Generates an EXIF-orientation-corrected thumbnail JPEG for fast grid scrolling.
+     * Generates an EXIF-orientation-corrected thumbnail JPEG atomically via `.part` temp file
+     * so interrupted writes can never leave a corrupted/gray thumbnail on disk.
      */
     suspend fun generateThumbnail(
         sourceJpeg: File,
         destThumb: File,
         maxDimension: Int = 560
     ): Boolean = withContext(Dispatchers.IO) {
+        val tempFile = File(destThumb.parentFile ?: sessionCacheDir, ".${destThumb.name}.part")
         runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(sourceJpeg.absolutePath, bounds)
@@ -120,13 +124,35 @@ class CacheQuotaManager(
                 ?: return@runCatching false
 
             val rotated = applyExifOrientation(sourceJpeg, decoded)
-            destThumb.parentFile?.mkdirs()
-            FileOutputStream(destThumb).use { out ->
-                rotated.compress(Bitmap.CompressFormat.JPEG, 86, out)
+            try {
+                destThumb.parentFile?.mkdirs()
+                tempFile.delete()
+                FileOutputStream(tempFile).use { out ->
+                    val ok = rotated.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                    if (!ok) {
+                        tempFile.delete()
+                        return@runCatching false
+                    }
+                    out.fd.sync()
+                }
+            } finally {
+                if (rotated !== decoded) decoded.recycle()
+                rotated.recycle()
             }
-            if (rotated !== decoded) decoded.recycle()
-            rotated.recycle()
-            true
+
+            if (!isValidJpegFile(tempFile)) {
+                tempFile.delete()
+                return@runCatching false
+            }
+
+            if (destThumb.exists()) destThumb.delete()
+            if (!tempFile.renameTo(destThumb)) {
+                tempFile.copyTo(destThumb, overwrite = true)
+                tempFile.delete()
+            }
+            isValidJpegFile(destThumb)
+        }.onFailure {
+            tempFile.delete()
         }.getOrDefault(false)
     }
 
@@ -159,5 +185,77 @@ class CacheQuotaManager(
 
     companion object {
         const val DEFAULT_QUOTA_BYTES: Long = 2L * 1024L * 1024L * 1024L // 2 GB
+        private const val MIN_VALID_JPEG_BYTES = 128
+        private const val EOI_TAIL_WINDOW_BYTES = 64
+
+        /**
+         * Verifies JPEG Start-Of-Image (FF D8) and End-Of-Image (FF D9) markers within the trailing
+         * window (tolerating camera padding zeros after EOI) to reject 0-byte or truncated buffers.
+         */
+        fun isValidJpegBytes(bytes: ByteArray?): Boolean {
+            if (bytes == null || bytes.size < MIN_VALID_JPEG_BYTES) return false
+            if (bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return false
+            val start = (bytes.size - EOI_TAIL_WINDOW_BYTES).coerceAtLeast(2)
+            for (i in bytes.size - 2 downTo start) {
+                if (bytes[i] == 0xFF.toByte() && bytes[i + 1] == 0xD9.toByte()) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Fast seek-based JPEG integrity check reading only the first 2 bytes and last 64 bytes.
+         */
+        fun isValidJpegFile(file: File?): Boolean {
+            if (file == null || !file.exists() || !file.isFile) return false
+            val len = file.length()
+            if (len < MIN_VALID_JPEG_BYTES.toLong()) return false
+            return runCatching {
+                RandomAccessFile(file, "r").use { raf ->
+                    val header = ByteArray(2)
+                    if (raf.read(header) != 2) return@use false
+                    if (header[0] != 0xFF.toByte() || header[1] != 0xD8.toByte()) return@use false
+
+                    val tailLen = min(len, EOI_TAIL_WINDOW_BYTES.toLong()).toInt()
+                    val tail = ByteArray(tailLen)
+                    raf.seek(len - tailLen)
+                    raf.readFully(tail)
+                    for (i in tail.size - 2 downTo 0) {
+                        if (tail[i] == 0xFF.toByte() && tail[i + 1] == 0xD9.toByte()) {
+                            return@use true
+                        }
+                    }
+                    false
+                }
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Writes bytes to a hidden `.part` file, fsyncs, and atomically renames into [destFile].
+         */
+        fun writeBytesAtomically(destFile: File, bytes: ByteArray): Boolean {
+            if (bytes.isEmpty()) return false
+            val parent = destFile.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val tempFile = File(parent, ".${destFile.name}.part")
+            return runCatching {
+                tempFile.delete()
+                FileOutputStream(tempFile).use { fos ->
+                    fos.write(bytes)
+                    fos.fd.sync()
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.copyTo(destFile, overwrite = true)
+                    tempFile.delete()
+                }
+                destFile.exists() && destFile.length() == bytes.size.toLong()
+            }.onFailure {
+                tempFile.delete()
+            }.getOrDefault(false)
+        }
     }
 }

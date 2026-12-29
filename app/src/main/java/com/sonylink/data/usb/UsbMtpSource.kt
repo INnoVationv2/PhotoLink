@@ -14,22 +14,28 @@ import com.sonylink.data.cache.CacheQuotaManager
 import com.sonylink.data.exif.ExifParser
 import com.sonylink.data.local.CachedPhotoDao
 import com.sonylink.data.local.CachedPhotoEntity
+import com.sonylink.data.local.DeletedPhotoDao
+import com.sonylink.data.local.DeletedPhotoEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.coroutineContext
 
 /**
  * Wired USB-C MTP CameraSource backed by Android's native C++ [MtpDevice].
  *
  * - Strictly filters out RAW (.ARW) & videos, showing only JPEG (.JPG / .JPEG).
- * - Loads lightweight thumbnails + embedded EXIF immediately; downloads full 33MP JPEG only when
- *   user taps "显示原图" or "保存到相册".
+ * - Loads all camera JPEGs (including previously deleted ones so [PhotoRepository] routes
+ *   them into the collapsible 「已删除」 section on reconnect, where tapping still loads full JPEG).
+ * - Writes thumbnails atomically after JPEG SOI/EOI validation and self-heals any missing or
+ *   corrupted thumbnails on subsequent syncs or original downloads.
  * - Serializes all USB MTP transactions with [usbMutex] so incremental 1.5s sync never collides
  *   with an active original download.
  */
@@ -37,7 +43,8 @@ class UsbMtpSource(
     private val usbManager: UsbManager,
     private val usbDevice: UsbDevice,
     private val cacheManager: CacheQuotaManager,
-    private val cachedPhotoDao: CachedPhotoDao
+    private val cachedPhotoDao: CachedPhotoDao,
+    private val deletedPhotoDao: DeletedPhotoDao
 ) : CameraSource {
 
     override val transportType: TransportType = TransportType.USB_MTP
@@ -54,6 +61,11 @@ class UsbMtpSource(
     val deviceDisplayName: String
         get() = usbDevice.productName?.takeIf { it.isNotBlank() } ?: "Sony A7C II (USB)"
 
+    /**
+     * Opens the USB MTP session quickly without running the initial SD card scan, so
+     * [com.sonylink.core.source.ConnectionCoordinator] can launch [syncIncremental] in a
+     * cancellable job without blocking disconnect handling.
+     */
     override suspend fun start(): Unit = withContext(Dispatchers.IO) {
         usbMutex.withLock {
             if (mtpDevice != null) return@withLock
@@ -66,7 +78,6 @@ class UsbMtpSource(
             }
             mtpDevice = dev
         }
-        syncIncremental()
     }
 
     override suspend fun stop() = withContext(Dispatchers.IO) {
@@ -80,26 +91,97 @@ class UsbMtpSource(
     }
 
     /**
-     * Fast incremental MTP object handle diff.
-     * Only fetches metadata & thumbnails for newly discovered JPEG handles.
+     * Clears in-session permanently dismissed IDs/handles so removed blacklist entries
+     * can be re-discovered on the next [syncIncremental] pass.
+     */
+    suspend fun clearDismissed(ids: Set<String>? = null) = withContext(Dispatchers.IO) {
+        usbMutex.withLock {
+            if (ids == null) {
+                dismissedIds.clear()
+                knownHandles.removeAll(dismissedHandles)
+                dismissedHandles.clear()
+            } else if (ids.isNotEmpty()) {
+                dismissedIds.removeAll(ids)
+                knownHandles.removeAll(dismissedHandles)
+                dismissedHandles.clear()
+            }
+        }
+    }
+
+    /**
+     * Fast incremental MTP object handle diff with self-healing for missing/corrupt thumbnails.
+     * Blacklisted photos remain discoverable on reconnect so the repository routes them into the
+     * collapsible 「已删除」 section instead of hiding them irreversibly.
      */
     override suspend fun syncIncremental(): Boolean = withContext(Dispatchers.IO) {
+        val healedItems = mutableListOf<PhotoItem>()
         val newlyLoaded = mutableListOf<PhotoItem>()
         var removedHandles = emptySet<Int>()
 
         usbMutex.withLock {
             val dev = mtpDevice ?: return@withContext false
-            val storageIds = dev.storageIds ?: return@withContext false
+            val storageIds = runCatching { dev.storageIds }.getOrNull() ?: return@withContext false
 
+            // 1. Self-healing pass: repair any existing items whose thumbnail is missing or truncated
+            val itemsNeedingThumbRepair = _photosFlow.value.filter { item ->
+                val handle = item.mtpObjectHandle
+                if (handle == null || item.id in dismissedIds) return@filter false
+                val thumbValid = item.thumbnailPath?.let(::File)?.let { CacheQuotaManager.isValidJpegFile(it) } == true
+                !thumbValid
+            }
+            for (item in itemsNeedingThumbRepair) {
+                if (!coroutineContext.isActive || mtpDevice == null) break
+                val handle = item.mtpObjectHandle ?: continue
+                val thumbFile = cacheManager.thumbFileFor(item.id)
+                val existingOrig = item.originalPath?.let(::File)?.takeIf { CacheQuotaManager.isValidJpegFile(it) }
+
+                val repairedPath = when {
+                    CacheQuotaManager.isValidJpegFile(thumbFile) -> thumbFile.absolutePath
+                    existingOrig != null -> {
+                        if (cacheManager.generateThumbnail(existingOrig, thumbFile)) {
+                            thumbFile.absolutePath
+                        } else {
+                            existingOrig.absolutePath
+                        }
+                    }
+                    else -> {
+                        val thumbBytes = runCatching { dev.getThumbnail(handle) }.getOrNull()
+                        if (CacheQuotaManager.isValidJpegBytes(thumbBytes)) {
+                            if (CacheQuotaManager.writeBytesAtomically(thumbFile, thumbBytes!!)) {
+                                thumbFile.absolutePath
+                            } else {
+                                null
+                            }
+                        } else {
+                            if (runCatching { dev.storageIds }.getOrNull() == null) break
+                            null
+                        }
+                    }
+                }
+
+                if (repairedPath != null) {
+                    healedItems.add(item.copy(thumbnailPath = repairedPath))
+                }
+            }
+
+            // 2. Discover current JPEG object handles
             val currentHandles = LinkedHashSet<Int>()
             for (storageId in storageIds) {
-                val exifJpegHandles = dev.getObjectHandles(storageId, MtpConstants.FORMAT_EXIF_JPEG, 0)
+                if (!coroutineContext.isActive || mtpDevice == null) break
+                val exifJpegHandles = runCatching {
+                    dev.getObjectHandles(storageId, MtpConstants.FORMAT_EXIF_JPEG, 0)
+                }.getOrNull()
                 if (exifJpegHandles != null && exifJpegHandles.isNotEmpty()) {
                     exifJpegHandles.forEach { currentHandles.add(it) }
                 } else {
-                    // Fallback scan in case camera exposes generic format codes
-                    dev.getObjectHandles(storageId, 0, 0)?.forEach { currentHandles.add(it) }
+                    runCatching { dev.getObjectHandles(storageId, 0, 0) }
+                        .getOrNull()
+                        ?.forEach { currentHandles.add(it) }
                 }
+            }
+
+            if (currentHandles.isEmpty() && runCatching { dev.storageIds }.getOrNull() == null) {
+                return@withContext false
             }
 
             removedHandles = knownHandles - currentHandles
@@ -107,21 +189,32 @@ class UsbMtpSource(
                 knownHandles.removeAll(removedHandles)
             }
 
-            // Process newest handles first (higher handle numbers / reverse camera write order)
+            // 3. Process newest handles first; never mark handles as known if USB drops mid-transfer
             val newHandles = currentHandles
                 .filter { it !in knownHandles && it !in dismissedHandles }
                 .sortedDescending()
             for (handle in newHandles) {
-                knownHandles.add(handle)
-                val info = dev.getObjectInfo(handle) ?: continue
+                if (!coroutineContext.isActive || mtpDevice == null) break
+
+                val info = runCatching { dev.getObjectInfo(handle) }.getOrNull()
+                if (info == null) {
+                    if (runCatching { dev.storageIds }.getOrNull() == null) break
+                    knownHandles.add(handle)
+                    continue
+                }
+
                 val name = info.name?.trim().orEmpty()
-                if (!PhotoFingerprint.isJpegFileName(name)) continue
+                if (!PhotoFingerprint.isJpegFileName(name)) {
+                    knownHandles.add(handle)
+                    continue
+                }
 
                 val sizeBytes = info.compressedSizeLong
                 val createdMs = info.dateCreated.takeIf { it > 0L } ?: System.currentTimeMillis()
-                val thumbBytes = runCatching { dev.getThumbnail(handle) }.getOrNull()
-                val thumbExif = if (thumbBytes != null && thumbBytes.isNotEmpty()) {
-                    ExifParser.parseBytes(thumbBytes, fallbackEpochMs = createdMs)
+                val rawThumbBytes = runCatching { dev.getThumbnail(handle) }.getOrNull()
+                val validThumbBytes = rawThumbBytes?.takeIf { CacheQuotaManager.isValidJpegBytes(it) }
+                val thumbExif = if (validThumbBytes != null) {
+                    ExifParser.parseBytes(validThumbBytes, fallbackEpochMs = createdMs)
                 } else {
                     ExifInfo(
                         capturedEpochMs = createdMs,
@@ -136,18 +229,36 @@ class UsbMtpSource(
                     capturedTimeKey = timeKey,
                     fileSizeBytes = sizeBytes
                 )
-                if (photoId in dismissedIds) continue
+
+                if (photoId in dismissedIds) {
+                    dismissedHandles.add(handle)
+                    knownHandles.add(handle)
+                    continue
+                }
 
                 val thumbFile = cacheManager.thumbFileFor(photoId)
-                if (!thumbFile.exists() && thumbBytes != null && thumbBytes.isNotEmpty()) {
-                    runCatching {
-                        thumbFile.parentFile?.mkdirs()
-                        thumbFile.writeBytes(thumbBytes)
+                val thumbAlreadyValid = CacheQuotaManager.isValidJpegFile(thumbFile)
+                if (!thumbAlreadyValid) {
+                    if (thumbFile.exists()) {
+                        thumbFile.delete()
+                    }
+                    if (validThumbBytes != null) {
+                        CacheQuotaManager.writeBytesAtomically(thumbFile, validThumbBytes)
+                    } else if (runCatching { dev.storageIds }.getOrNull() == null) {
+                        // USB cable was unplugged while fetching this thumbnail; leave handle unknown so replug retries
+                        break
                     }
                 }
 
+                knownHandles.add(handle)
+
                 val existingOrig = cacheManager.originalCacheFileFor(photoId, name)
-                val hasOrig = existingOrig.exists() && existingOrig.length() > 0L
+                val hasOrig = CacheQuotaManager.isValidJpegFile(existingOrig)
+                val finalThumbPath = when {
+                    CacheQuotaManager.isValidJpegFile(thumbFile) -> thumbFile.absolutePath
+                    hasOrig -> existingOrig.absolutePath
+                    else -> null
+                }
 
                 val fullWidth = if (info.imagePixWidth > 0) info.imagePixWidth else thumbExif.width
                 val fullHeight = if (info.imagePixHeight > 0) info.imagePixHeight else thumbExif.height
@@ -159,7 +270,7 @@ class UsbMtpSource(
                         sourceType = TransportType.USB_MTP,
                         capturedEpochMs = if (thumbExif.capturedEpochMs > 0L) thumbExif.capturedEpochMs else createdMs,
                         fileSizeBytes = sizeBytes,
-                        thumbnailPath = thumbFile.takeIf { it.exists() }?.absolutePath,
+                        thumbnailPath = finalThumbPath,
                         originalPath = existingOrig.takeIf { hasOrig }?.absolutePath,
                         originalStatus = if (hasOrig) OriginalStatus.READY else OriginalStatus.NOT_DOWNLOADED,
                         mtpObjectHandle = handle,
@@ -169,22 +280,23 @@ class UsbMtpSource(
             }
         }
 
-        if (newlyLoaded.isEmpty() && removedHandles.isEmpty()) {
+        if (healedItems.isEmpty() && newlyLoaded.isEmpty() && removedHandles.isEmpty()) {
             return@withContext false
         }
 
-        if (newlyLoaded.isNotEmpty()) {
-            cachedPhotoDao.upsertAll(newlyLoaded.map { CachedPhotoEntity.fromPhotoItem(it) })
+        val toPersist = (healedItems + newlyLoaded).filterNot { it.id in dismissedIds }
+        if (toPersist.isNotEmpty()) {
+            cachedPhotoDao.upsertAll(toPersist.map { CachedPhotoEntity.fromPhotoItem(it) })
         }
 
+        val healedMap = healedItems.associateBy { it.id }
         _photosFlow.update { existing ->
-            val filteredExisting = if (removedHandles.isEmpty()) {
-                existing
-            } else {
-                existing.filterNot { it.mtpObjectHandle in removedHandles }
-            }
-            val existingIds = newlyLoaded.map { it.id }.toHashSet()
-            val merged = newlyLoaded + filteredExisting.filterNot { it.id in existingIds }
+            val filteredExisting = existing
+                .filterNot { it.mtpObjectHandle in removedHandles || it.id in dismissedIds }
+                .map { item -> healedMap[item.id] ?: item }
+            val filteredNew = newlyLoaded.filterNot { it.id in dismissedIds }
+            val newIds = filteredNew.map { it.id }.toHashSet()
+            val merged = filteredNew + filteredExisting.filterNot { it.id in newIds }
             merged.sortedWith(
                 compareByDescending<PhotoItem> { it.capturedEpochMs }
                     .thenByDescending { it.mtpObjectHandle ?: 0 }
@@ -197,7 +309,7 @@ class UsbMtpSource(
         val existingPath = photo.originalPath
         if (existingPath != null) {
             val f = File(existingPath)
-            if (f.exists() && f.length() > 0L) return@withContext Result.success(f)
+            if (CacheQuotaManager.isValidJpegFile(f)) return@withContext Result.success(f)
         }
 
         val handle = photo.mtpObjectHandle
@@ -229,18 +341,20 @@ class UsbMtpSource(
 
         importedResult.onSuccess { savedFile ->
             val fullExif = ExifParser.parseFile(savedFile)
-            // If thumbnail was missing earlier, generate one from the full JPEG now
             val thumbFile = cacheManager.thumbFileFor(photo.id)
-            if (!thumbFile.exists()) {
+            if (!CacheQuotaManager.isValidJpegFile(thumbFile)) {
+                if (thumbFile.exists()) thumbFile.delete()
                 cacheManager.generateThumbnail(savedFile, thumbFile)
             }
+            val finalThumbPath = thumbFile.takeIf { CacheQuotaManager.isValidJpegFile(it) }?.absolutePath
+                ?: savedFile.absolutePath
 
             var updatedItem: PhotoItem? = null
             _photosFlow.update { list ->
                 list.map { item ->
                     if (item.id == photo.id) {
                         item.copy(
-                            thumbnailPath = item.thumbnailPath ?: thumbFile.takeIf { it.exists() }?.absolutePath,
+                            thumbnailPath = finalThumbPath,
                             originalPath = savedFile.absolutePath,
                             originalStatus = OriginalStatus.READY,
                             exif = fullExif
@@ -262,8 +376,21 @@ class UsbMtpSource(
 
     override suspend fun deletePhotos(photos: List<PhotoItem>): Int = withContext(Dispatchers.IO) {
         if (photos.isEmpty()) return@withContext 0
+        val now = System.currentTimeMillis()
         val ids = photos.map { it.id }.toSet()
         val favRoot = runCatching { cacheManager.favoritesDir.canonicalPath }.getOrDefault("")
+
+        val deletedRecords = photos.map { photo ->
+            DeletedPhotoEntity(
+                id = photo.id,
+                fileName = photo.fileName,
+                fileSizeBytes = photo.fileSizeBytes,
+                deletedAtEpochMs = now
+            )
+        }
+        deletedRecords.chunked(500).forEach { chunk ->
+            deletedPhotoDao.upsertAll(chunk)
+        }
 
         usbMutex.withLock {
             val dev = mtpDevice
@@ -272,8 +399,8 @@ class UsbMtpSource(
                 photo.mtpObjectHandle?.let { handle ->
                     dismissedHandles.add(handle)
                     knownHandles.remove(handle)
-                    // Best-effort camera card deletion; if camera firmware or SD lock blocks it,
-                    // dismissedHandles prevents the photo from respawning during 1.5s sync.
+                    // Best-effort camera card deletion; deletedPhotoDao routes the photo into
+                    // 「已删除」 on reconnect even if camera firmware or SD lock blocks deleteObject.
                     runCatching { dev?.deleteObject(handle) }
                 }
             }

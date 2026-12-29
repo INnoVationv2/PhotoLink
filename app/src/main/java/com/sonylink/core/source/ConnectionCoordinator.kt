@@ -16,6 +16,7 @@ import com.sonylink.data.ftp.EmbeddedFtpServer
 import com.sonylink.data.ftp.WifiDirectHotspotManager
 import com.sonylink.data.ftp.WifiFtpSource
 import com.sonylink.data.local.CachedPhotoDao
+import com.sonylink.data.local.DeletedPhotoDao
 import com.sonylink.data.usb.UsbMtpSource
 import com.sonylink.service.ConnectionKeepAliveService
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,7 @@ class ConnectionCoordinator(
     private val appContext: Context,
     private val cacheManager: CacheQuotaManager,
     private val cachedPhotoDao: CachedPhotoDao,
+    private val deletedPhotoDao: DeletedPhotoDao,
     val settingsRepository: SettingsRepository,
     val hotspotManager: WifiDirectHotspotManager,
     val wifiFtpSource: WifiFtpSource
@@ -58,6 +60,7 @@ class ConnectionCoordinator(
     private val lanWifiSessionActiveFlow = MutableStateFlow(false)
 
     private var foregroundPollingJob: Job? = null
+    private var usbSyncJob: Job? = null
     private var foregroundWaitTimeoutJob: Job? = null
     private var backgroundIdleHibernateJob: Job? = null
     private var usbReceiverRegistered = false
@@ -370,13 +373,25 @@ class ConnectionCoordinator(
         }
     }
 
-    suspend fun deleteAlbumPhotos(photos: List<PhotoItem>): Int {
+    suspend fun permanentlyDeleteAlbumPhotos(photos: List<PhotoItem>): Int {
         if (photos.isEmpty()) return 0
         val usbSource = activeUsbSourceFlow.value
         return if (usbSource != null) {
             usbSource.deletePhotos(photos)
         } else {
             wifiFtpSource.deletePhotos(photos)
+        }
+    }
+
+    /**
+     * Notifies the active camera source when entries are removed from or cleared in the blacklist
+     * so previously dismissed USB handles can be re-discovered on the next incremental sync.
+     */
+    fun onBlacklistChanged(removedIds: Set<String>? = null) {
+        val usbSource = activeUsbSourceFlow.value ?: return
+        scope.launch {
+            usbSource.clearDismissed(removedIds)
+            runCatching { usbSource.syncIncremental() }
         }
     }
 
@@ -416,7 +431,8 @@ class ConnectionCoordinator(
                 usbManager = usbManager,
                 usbDevice = device,
                 cacheManager = cacheManager,
-                cachedPhotoDao = cachedPhotoDao
+                cachedPhotoDao = cachedPhotoDao,
+                deletedPhotoDao = deletedPhotoDao
             )
 
             runCatching {
@@ -431,6 +447,10 @@ class ConnectionCoordinator(
                 hotspotManager.stopHotspot()
 
                 activeUsbSourceFlow.value = usbSource
+                usbSyncJob?.cancel()
+                usbSyncJob = scope.launch {
+                    runCatching { usbSource.syncIncremental() }
+                }
                 if (isForegroundFlow.value) {
                     startForegroundUsbPolling()
                 }
@@ -443,8 +463,10 @@ class ConnectionCoordinator(
     }
 
     private suspend fun handleUsbDisconnected() {
+        usbSyncJob?.cancel()
+        usbSyncJob = null
+        stopForegroundUsbPolling()
         stateMutex.withLock {
-            stopForegroundUsbPolling()
             val prev = activeUsbSourceFlow.value
             activeUsbSourceFlow.value = null
             prev?.stop()

@@ -1,5 +1,6 @@
 package com.sonylink.ui.album
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,11 +52,16 @@ import com.sonylink.core.model.ConnectionState
 import com.sonylink.core.settings.AppSettings
 import com.sonylink.data.ftp.EmbeddedFtpServer
 import com.sonylink.data.ftp.WifiDirectHotspotManager
+import com.sonylink.data.local.DeletedPhotoEntity
 import com.sonylink.ui.MainViewModel
 import com.sonylink.ui.SheetSection
 import com.sonylink.ui.theme.SlateColors
+import com.sonylink.ui.theme.SlateDeleteConfirmDialog
 import com.sonylink.ui.theme.horizontalSafeCutoutPadding
 import com.sonylink.ui.theme.slateClickable
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,14 +72,21 @@ fun SetupGuideSheet(
     connectionState: ConnectionState,
     settings: AppSettings,
     sessionCacheBytes: Long,
+    blacklistEntries: List<DeletedPhotoEntity>,
     hasWifiPermission: Boolean,
     onRequestWifiPermission: () -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onResetSettings: () -> Unit,
     onClearCache: () -> Unit,
+    onRemoveBlacklistEntries: (List<String>) -> Unit,
+    onClearBlacklist: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    BackHandler(enabled = activeSection == SheetSection.BLACKLIST) {
+        onSelectSection(SheetSection.SETTINGS)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -86,67 +103,80 @@ fun SetupGuideSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Panel header: Title + single-line description without trailing period (DESIGN.md §2.9)
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = if (activeSection == SheetSection.SETTINGS) "偏好与运行参数设置" else "A7C II 连接配置指引",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = SlateColors.TextStrong
+            if (activeSection == SheetSection.BLACKLIST) {
+                BlacklistManagementContent(
+                    entries = blacklistEntries,
+                    onBack = { onSelectSection(SheetSection.SETTINGS) },
+                    onRemoveEntries = onRemoveBlacklistEntries,
+                    onClearAll = onClearBlacklist
                 )
-                Text(
-                    text = if (activeSection == SheetSection.SETTINGS) {
-                        "自定义轮询频率、等待时长、省电休眠、缓存配额与看图交互"
-                    } else {
-                        "一次性配置无线固定 IP 热点或 USB-C 有线读卡参数"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SlateColors.TextMuted
-                )
-            }
-
-            // Segmented section switcher: 常用设置 | 连接指引
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(SlateColors.BgDeep)
-                    .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(8.dp))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                SheetSegmentButton(
-                    title = "常用设置",
-                    selected = activeSection == SheetSection.SETTINGS,
-                    onClick = { onSelectSection(SheetSection.SETTINGS) },
-                    modifier = Modifier.weight(1f)
-                )
-                SheetSegmentButton(
-                    title = "连接指引",
-                    selected = activeSection == SheetSection.GUIDE,
-                    onClick = { onSelectSection(SheetSection.GUIDE) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            when (activeSection) {
-                SheetSection.SETTINGS -> {
-                    SettingsSectionContent(
-                        settings = settings,
-                        sessionCacheBytes = sessionCacheBytes,
-                        onUpdateSettings = onUpdateSettings,
-                        onResetSettings = onResetSettings,
-                        onClearCache = onClearCache
+            } else {
+                // Panel header: Title + single-line description without trailing period (DESIGN.md §2.9)
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = if (activeSection == SheetSection.SETTINGS) "偏好与运行参数设置" else "A7C II 连接配置指引",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = SlateColors.TextStrong
+                    )
+                    Text(
+                        text = if (activeSection == SheetSection.SETTINGS) {
+                            "自定义轮询频率、等待时长、省电休眠、缓存配额与看图交互"
+                        } else {
+                            "一次性配置无线固定 IP 热点或 USB-C 有线读卡参数"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateColors.TextMuted
                     )
                 }
 
-                SheetSection.GUIDE -> {
-                    GuideSectionContent(
-                        connectionState = connectionState,
-                        settings = settings,
-                        hasWifiPermission = hasWifiPermission,
-                        onRequestWifiPermission = onRequestWifiPermission
+                // Segmented section switcher: 常用设置 | 连接指引
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SlateColors.BgDeep)
+                        .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(8.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SheetSegmentButton(
+                        title = "常用设置",
+                        selected = activeSection == SheetSection.SETTINGS,
+                        onClick = { onSelectSection(SheetSection.SETTINGS) },
+                        modifier = Modifier.weight(1f)
                     )
+                    SheetSegmentButton(
+                        title = "连接指引",
+                        selected = activeSection == SheetSection.GUIDE,
+                        onClick = { onSelectSection(SheetSection.GUIDE) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                when (activeSection) {
+                    SheetSection.SETTINGS -> {
+                        SettingsSectionContent(
+                            settings = settings,
+                            sessionCacheBytes = sessionCacheBytes,
+                            blacklistCount = blacklistEntries.size,
+                            onOpenBlacklist = { onSelectSection(SheetSection.BLACKLIST) },
+                            onUpdateSettings = onUpdateSettings,
+                            onResetSettings = onResetSettings,
+                            onClearCache = onClearCache
+                        )
+                    }
+
+                    SheetSection.GUIDE -> {
+                        GuideSectionContent(
+                            connectionState = connectionState,
+                            settings = settings,
+                            hasWifiPermission = hasWifiPermission,
+                            onRequestWifiPermission = onRequestWifiPermission
+                        )
+                    }
+
+                    SheetSection.BLACKLIST -> Unit
                 }
             }
         }
@@ -186,6 +216,8 @@ private fun SheetSegmentButton(
 private fun SettingsSectionContent(
     settings: AppSettings,
     sessionCacheBytes: Long,
+    blacklistCount: Int,
+    onOpenBlacklist: () -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onResetSettings: () -> Unit,
     onClearCache: () -> Unit
@@ -315,6 +347,50 @@ private fun SettingsSectionContent(
                         text = "立即清理",
                         fontSize = 12.sp,
                         color = SlateColors.TextCode
+                    )
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = SlateColors.BorderSubtle)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .slateClickable(onClick = onOpenBlacklist)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "黑名单管理",
+                        fontSize = 13.sp,
+                        color = SlateColors.TextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "管理已删除照片记录，移除后可恢复正常显示",
+                        fontSize = 11.sp,
+                        color = SlateColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "$blacklistCount 项",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = SlateColors.TextCode
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = SlateColors.TextMuted,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
@@ -652,6 +728,262 @@ private fun SectionBlock(
         )
         content()
     }
+}
+
+@Composable
+private fun BlacklistManagementContent(
+    entries: List<DeletedPhotoEntity>,
+    onBack: () -> Unit,
+    onRemoveEntries: (List<String>) -> Unit,
+    onClearAll: () -> Unit
+) {
+    var rawSelectedIds by remember { mutableStateOf(setOf<String>()) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+
+    val validIds = remember(entries) { entries.map { it.id }.toSet() }
+    val selectedIds = rawSelectedIds.intersect(validIds)
+    val allSelected = entries.isNotEmpty() && selectedIds.size == entries.size
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .slateClickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(SlateColors.SurfaceChip)
+                        .border(1.dp, SlateColors.BorderSubtle, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "返回设置",
+                        tint = SlateColors.TextStrong,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "黑名单管理",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SlateColors.TextStrong
+                )
+                Text(
+                    text = "按删除时间从最近到最远排序，移出后照片可重新正常显示",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SlateColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (entries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SlateColors.BgDeep)
+                    .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(8.dp))
+                    .padding(vertical = 32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "黑名单为空",
+                    fontSize = 13.sp,
+                    color = SlateColors.TextMuted
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(SlateColors.SurfaceChip)
+                        .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(6.dp))
+                        .slateClickable {
+                            rawSelectedIds = if (allSelected) emptySet() else validIds
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (allSelected) "取消全选" else "全选",
+                        fontSize = 12.sp,
+                        color = SlateColors.TextPrimary
+                    )
+                }
+
+                val removeEnabled = selectedIds.isNotEmpty()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (removeEnabled) SlateColors.SurfaceSelected else SlateColors.BgDeep)
+                        .border(
+                            width = 1.dp,
+                            color = if (removeEnabled) SlateColors.BorderAccentMuted else SlateColors.BorderSubtle,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .slateClickable(enabled = removeEnabled) {
+                            val toRemove = selectedIds.toList()
+                            rawSelectedIds = emptySet()
+                            onRemoveEntries(toRemove)
+                        }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (removeEnabled) "移除所选 (${selectedIds.size})" else "移除所选",
+                        fontSize = 12.sp,
+                        color = if (removeEnabled) SlateColors.Accent else SlateColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(SlateColors.SurfaceChip)
+                        .border(1.dp, SlateColors.Heart.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .slateClickable { showClearConfirm = true }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "一键清除",
+                        fontSize = 12.sp,
+                        color = SlateColors.Heart,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            // Use Column/forEachInside BoxedList rather than nested LazyColumn because SetupGuideSheet scrolls vertically
+            SlateBoxedList {
+                entries.forEachIndexed { index, entry ->
+                    if (index > 0) {
+                        HorizontalDivider(thickness = 1.dp, color = SlateColors.BorderSubtle)
+                    }
+                    val isSelected = entry.id in selectedIds
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .background(if (isSelected) SlateColors.SurfaceSelected else Color.Transparent)
+                            .slateClickable {
+                                rawSelectedIds = if (isSelected) {
+                                    selectedIds - entry.id
+                                } else {
+                                    selectedIds + entry.id
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(if (isSelected) SlateColors.Accent else SlateColors.SurfaceChip)
+                                .border(
+                                    width = 1.2.dp,
+                                    color = if (isSelected) SlateColors.Accent else SlateColors.BorderCard,
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = "已选中",
+                                    tint = SlateColors.BgDeep,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = entry.fileName,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = SlateColors.TextCode,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = formatBlacklistTime(entry.deletedAtEpochMs),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = SlateColors.TextMuted
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .slateClickable {
+                                    rawSelectedIds = selectedIds - entry.id
+                                    onRemoveEntries(listOf(entry.id))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "移除此项",
+                                tint = SlateColors.TextMuted,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearConfirm) {
+        SlateDeleteConfirmDialog(
+            title = "清空全部黑名单？",
+            description = "共 ${entries.size} 条记录将被清空，相机内仍在的照片下次连接会回到正常相册",
+            confirmLabel = "一键清除",
+            onConfirm = {
+                showClearConfirm = false
+                rawSelectedIds = emptySet()
+                onClearAll()
+            },
+            onDismiss = { showClearConfirm = false }
+        )
+    }
+}
+
+private val BLACKLIST_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+
+private fun formatBlacklistTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "--"
+    return Instant.ofEpochMilli(epochMs)
+        .atZone(ZoneId.systemDefault())
+        .format(BLACKLIST_TIME_FORMATTER)
 }
 
 private fun formatQuotaMb(mb: Int): String {

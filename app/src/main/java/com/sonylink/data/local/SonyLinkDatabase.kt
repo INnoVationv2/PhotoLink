@@ -10,12 +10,15 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.sonylink.core.model.ExifInfo
 import com.sonylink.core.model.FavoriteQuality
 import com.sonylink.core.model.OriginalStatus
 import com.sonylink.core.model.PhotoItem
 import com.sonylink.core.model.TransportType
 import kotlinx.coroutines.flow.Flow
+import java.util.Locale
 
 @Entity(tableName = "favorites")
 data class FavoriteEntity(
@@ -134,6 +137,75 @@ data class CachedPhotoEntity(
     }
 }
 
+@Entity(tableName = "deleted_photos")
+data class DeletedPhotoEntity(
+    @PrimaryKey val id: String,
+    val fileName: String,
+    val fileSizeBytes: Long,
+    val deletedAtEpochMs: Long
+)
+
+/**
+ * Pure blocklist matcher for persistently suppressed deleted photos.
+ * Matches exact fingerprint IDs as well as case-insensitive (fileName, fileSizeBytes) pairs
+ * for positive byte sizes so cross-transport (USB/FTP) timestamp differences never re-import
+ * a deleted photo, while a freshly shot photo with a reset counter and different byte size is allowed.
+ */
+object DeletedPhotoFilter {
+    data class Snapshot(
+        val ids: Set<String>,
+        val nameAndSizes: Set<Pair<String, Long>>
+    ) {
+        fun isDeleted(photoId: String, fileName: String, fileSizeBytes: Long): Boolean {
+            if (photoId in ids) return true
+            if (fileSizeBytes > 0L) {
+                val key = fileName.trim().uppercase(Locale.US) to fileSizeBytes
+                if (key in nameAndSizes) return true
+            }
+            return false
+        }
+    }
+
+    fun fromEntities(entities: List<DeletedPhotoEntity>): Snapshot {
+        if (entities.isEmpty()) return Snapshot(emptySet(), emptySet())
+        val ids = HashSet<String>(entities.size)
+        val nameAndSizes = HashSet<Pair<String, Long>>(entities.size)
+        for (entity in entities) {
+            ids.add(entity.id)
+            if (entity.fileSizeBytes > 0L) {
+                nameAndSizes.add(entity.fileName.trim().uppercase(Locale.US) to entity.fileSizeBytes)
+            }
+        }
+        return Snapshot(ids = ids, nameAndSizes = nameAndSizes)
+    }
+
+    /**
+     * Returns the exact primary-key IDs of [entities] that match any item in [photos],
+     * covering cross-transport matches where the entity ID differs from [PhotoItem.id]
+     * but case-insensitive (fileName, fileSizeBytes) matches.
+     */
+    fun findMatchingIds(
+        photos: List<PhotoItem>,
+        entities: List<DeletedPhotoEntity>
+    ): List<String> {
+        if (photos.isEmpty() || entities.isEmpty()) return emptyList()
+        val photoIds = photos.map { it.id }.toHashSet()
+        val photoNameAndSizes = photos.mapNotNull { photo ->
+            if (photo.fileSizeBytes > 0L) {
+                photo.fileName.trim().uppercase(Locale.US) to photo.fileSizeBytes
+            } else {
+                null
+            }
+        }.toHashSet()
+        return entities.mapNotNull { entity ->
+            val idMatch = entity.id in photoIds
+            val nameSizeMatch = entity.fileSizeBytes > 0L &&
+                (entity.fileName.trim().uppercase(Locale.US) to entity.fileSizeBytes) in photoNameAndSizes
+            if (idMatch || nameSizeMatch) entity.id else null
+        }.distinct()
+    }
+}
+
 @Dao
 interface FavoriteDao {
     @Query("SELECT * FROM favorites ORDER BY favoritedAtEpochMs DESC")
@@ -173,16 +245,50 @@ interface CachedPhotoDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface DeletedPhotoDao {
+    @Query("SELECT * FROM deleted_photos ORDER BY deletedAtEpochMs DESC")
+    fun observeAll(): Flow<List<DeletedPhotoEntity>>
+
+    @Query("SELECT * FROM deleted_photos ORDER BY deletedAtEpochMs DESC")
+    suspend fun getAll(): List<DeletedPhotoEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<DeletedPhotoEntity>)
+
+    @Query("DELETE FROM deleted_photos WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
+    @Query("DELETE FROM deleted_photos")
+    suspend fun clearAll()
+}
+
 @Database(
-    entities = [FavoriteEntity::class, CachedPhotoEntity::class],
-    version = 1,
+    entities = [FavoriteEntity::class, CachedPhotoEntity::class, DeletedPhotoEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class SonyLinkDatabase : RoomDatabase() {
     abstract fun favoriteDao(): FavoriteDao
     abstract fun cachedPhotoDao(): CachedPhotoDao
+    abstract fun deletedPhotoDao(): DeletedPhotoDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `deleted_photos` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `fileName` TEXT NOT NULL,
+                        `fileSizeBytes` INTEGER NOT NULL,
+                        `deletedAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: SonyLinkDatabase? = null
 
@@ -192,7 +298,11 @@ abstract class SonyLinkDatabase : RoomDatabase() {
                     context.applicationContext,
                     SonyLinkDatabase::class.java,
                     "sonylink.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

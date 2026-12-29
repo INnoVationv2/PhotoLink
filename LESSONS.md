@@ -38,3 +38,18 @@ Read this file before changing code. Each entry records a real defect or near-mi
 - **Evidence**: Camera photos are predominantly `3:2` landscape; rotating an Android phone to landscape moves the front camera punch-hole and 3-button navigation bar to the left/right edges, obscuring top-left Back buttons and trailing status controls if only vertical insets are applied.
 - **Fix**: Pair vertical bar insets with `WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)`.
 - **Seen**: 1× (2026-12-28).
+
+**Key viewer state (`baseImage`, `scale`, `offset`, `pointerInput`) on stable `photoId`, never on mutable `imagePath`.**
+- **Evidence**: When USB MTP upgrades a photo from its `160×120` thumbnail to the full 33MP JPEG, `imagePath` changes from `thumbs/<id>.jpg` to `originals/<id>_DSCxxxx.JPG`. Keying `remember`/`DisposableEffect`/`pointerInput` on `imagePath` clears the displayed bitmap (black flash), resets zoom/pan, and cancels active touch gestures mid-drag.
+- **Fix**: Key state and gesture modifiers on `photoId`, keep the previous `baseImage` displayed until the new overview finishes decoding off the main thread, and pass latest callbacks through `rememberUpdatedState`.
+- **Seen**: 1× (2026-12-29).
+
+**Validate JPEG SOI/EOI markers, write thumbnails atomically, and version Coil cache keys by `(id, name, length, lastModified)`.**
+- **Evidence**: Unplugging a USB cable mid-scan left an empty/truncated thumbnail file in `thumbs/` and caused Coil to keep rendering a gray box even after replugging and viewing the full original until the app restarted.
+- **Fix**: Reject truncated/0-byte thumbnail buffers with `CacheQuotaManager.isValidJpegBytes`/`isValidJpegFile`, write thumbnails via `.part` + `fsync` + atomic rename, self-heal invalid thumbnails during `syncIncremental()` and `downloadOriginal()`, fall back to valid `originalPath`, and include file length/timestamp in Coil's memory/disk cache keys.
+- **Seen**: 1× (2026-12-29).
+
+**Always add an explicit Room `Migration` when introducing a new table instead of relying on `fallbackToDestructiveMigration()`.**
+- **Evidence**: Bumping `SonyLinkDatabase` from v1 to v2 to add `deleted_photos` without `MIGRATION_1_2` would drop and recreate the database on APK upgrade, wiping all saved `favorites`.
+- **Fix**: Register `MIGRATION_1_2` creating `deleted_photos` cleanly with `addMigrations(MIGRATION_1_2)`.
+- **Seen**: 1× (2026-12-29).

@@ -50,12 +50,14 @@ class AppContainer(app: Application) {
     val wifiFtpSource: WifiFtpSource = WifiFtpSource(
         ftpServer = ftpServer,
         cacheManager = cacheManager,
-        cachedPhotoDao = database.cachedPhotoDao()
+        cachedPhotoDao = database.cachedPhotoDao(),
+        deletedPhotoDao = database.deletedPhotoDao()
     )
     val coordinator: ConnectionCoordinator = ConnectionCoordinator(
         appContext = app,
         cacheManager = cacheManager,
         cachedPhotoDao = database.cachedPhotoDao(),
+        deletedPhotoDao = database.deletedPhotoDao(),
         settingsRepository = settingsRepository,
         hotspotManager = hotspotManager,
         wifiFtpSource = wifiFtpSource
@@ -65,6 +67,7 @@ class AppContainer(app: Application) {
         coordinator = coordinator,
         cacheManager = cacheManager,
         favoriteDao = database.favoriteDao(),
-        cachedPhotoDao = database.cachedPhotoDao()
+        cachedPhotoDao = database.cachedPhotoDao(),
+        deletedPhotoDao = database.deletedPhotoDao()
     )
 }

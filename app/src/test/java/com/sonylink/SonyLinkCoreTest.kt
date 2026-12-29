@@ -184,4 +184,44 @@ class SonyLinkCoreTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `jpeg integrity validator and atomic writer reject truncated or empty thumbnails`() {
+        val tempRoot = Files.createTempDirectory("sonylink_jpeg_valid").toFile()
+        try {
+            // Valid JPEG with trailing camera padding zeros after EOI (FF D9)
+            val validBytes = ByteArray(256) { 0x44 }.apply {
+                this[0] = 0xFF.toByte()
+                this[1] = 0xD8.toByte()
+                this[248] = 0xFF.toByte()
+                this[249] = 0xD9.toByte()
+                this[250] = 0x00
+                this[251] = 0x00
+            }
+            assertTrue(CacheQuotaManager.isValidJpegBytes(validBytes))
+
+            val dest = tempRoot.resolve("thumb.jpg")
+            assertTrue(CacheQuotaManager.writeBytesAtomically(dest, validBytes))
+            assertTrue(CacheQuotaManager.isValidJpegFile(dest))
+            assertArrayEquals(validBytes, dest.readBytes())
+            assertTrue(tempRoot.listFiles().orEmpty().none { it.name.endsWith(".part") })
+
+            // Truncated JPEG missing EOI marker (simulates USB cable unplugged mid-transfer)
+            val truncated = validBytes.copyOf(200)
+            assertFalse(CacheQuotaManager.isValidJpegBytes(truncated))
+            val truncatedFile = tempRoot.resolve("truncated.jpg").apply { writeBytes(truncated) }
+            assertFalse(CacheQuotaManager.isValidJpegFile(truncatedFile))
+
+            // 0-byte and non-JPEG files
+            val emptyFile = tempRoot.resolve("empty.jpg").apply { writeBytes(ByteArray(0)) }
+            val garbage = ByteArray(256) { 0x22 }
+            val garbageFile = tempRoot.resolve("garbage.jpg").apply { writeBytes(garbage) }
+            assertFalse(CacheQuotaManager.isValidJpegBytes(ByteArray(0)))
+            assertFalse(CacheQuotaManager.isValidJpegBytes(garbage))
+            assertFalse(CacheQuotaManager.isValidJpegFile(emptyFile))
+            assertFalse(CacheQuotaManager.isValidJpegFile(garbageFile))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

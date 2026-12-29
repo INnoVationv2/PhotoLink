@@ -31,9 +31,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.sonylink.ui.MainTab
 import com.sonylink.ui.MainViewModel
 import com.sonylink.ui.SheetSection
+import com.sonylink.ui.ViewerSource
 import com.sonylink.ui.album.AlbumAndFavoritesScreen
 import com.sonylink.ui.album.SetupGuideSheet
 import com.sonylink.ui.theme.SlateColors
@@ -114,11 +114,15 @@ private fun SonyLinkRoot(
             uiState = uiState,
             onSelectTab = viewModel::selectTab,
             onPhotoClick = viewModel::openViewer,
+            onToggleDeletedSection = viewModel::toggleDeletedSectionExpanded,
             onEnterSelectionMode = viewModel::enterSelectionMode,
             onTogglePhotoSelection = viewModel::togglePhotoSelection,
-            onToggleSelectAll = viewModel::toggleSelectAllCurrentTab,
+            onToggleSelectAll = viewModel::toggleSelectAllInSelectionScope,
             onExitSelectionMode = viewModel::exitSelectionMode,
-            onDeleteSelectedPhotos = viewModel::deleteSelectedPhotos,
+            onSoftDeleteSelectedPhotos = viewModel::softDeleteSelectedAlbumPhotos,
+            onRestoreSelectedDeletedPhotos = viewModel::restoreSelectedDeletedPhotos,
+            onPermanentDeleteSelectedDeletedPhotos = viewModel::permanentlyDeleteSelectedDeletedPhotos,
+            onDeleteSelectedFavoritePhotos = viewModel::deleteSelectedFavoritePhotos,
             onOpenGuideSheet = { viewModel.openSheet(SheetSection.GUIDE) },
             onOpenSettingsSheet = { viewModel.openSheet(SheetSection.SETTINGS) },
             onRetryConnection = viewModel::retryConnection
@@ -126,22 +130,30 @@ private fun SonyLinkRoot(
 
         val viewerCtx = uiState.viewerContext
         if (viewerCtx != null) {
-            val viewerPhotos = when (viewerCtx.sourceTab) {
-                MainTab.ALBUM -> uiState.albumPhotos
-                MainTab.FAVORITES -> uiState.favoritePhotos
+            val viewerPhotos = when (viewerCtx.source) {
+                ViewerSource.ALBUM -> uiState.albumPhotos
+                ViewerSource.ALBUM_DELETED -> uiState.deletedAlbumPhotos
+                ViewerSource.FAVORITES -> uiState.favoritePhotos
             }
             PhotoViewerScreen(
-                sourceTab = viewerCtx.sourceTab,
+                viewerSource = viewerCtx.source,
                 photos = viewerPhotos,
                 initialPhotoId = viewerCtx.initialPhotoId,
                 doubleTapZoomScale = uiState.settings.doubleTapZoomScale,
                 onBack = viewModel::closeViewer,
+                onAutoLoadOriginal = viewModel::autoLoadOriginal,
                 onLoadOriginal = viewModel::loadOriginal,
                 onToggleFavorite = viewModel::toggleFavorite,
+                onRestorePhoto = viewModel::restoreSinglePhoto,
                 onSaveToGallery = viewModel::saveToGallery,
                 onDeletePhoto = { photo ->
-                    viewModel.deleteSinglePhoto(viewerCtx.sourceTab, photo)
-                }
+                    when (viewerCtx.source) {
+                        ViewerSource.ALBUM -> viewModel.softDeleteSinglePhoto(photo)
+                        ViewerSource.FAVORITES -> viewModel.deleteSingleFavoritePhoto(photo)
+                        ViewerSource.ALBUM_DELETED -> viewModel.permanentlyDeleteSinglePhoto(photo)
+                    }
+                },
+                onPermanentDeletePhoto = viewModel::permanentlyDeleteSinglePhoto
             )
         }
 
@@ -153,11 +165,14 @@ private fun SonyLinkRoot(
                 connectionState = uiState.connectionState,
                 settings = uiState.settings,
                 sessionCacheBytes = uiState.sessionCacheBytes,
+                blacklistEntries = uiState.blacklistEntries,
                 hasWifiPermission = hasWifiPermissionProvider(),
                 onRequestWifiPermission = requestPermissionsAction,
                 onUpdateSettings = viewModel::updateSettings,
                 onResetSettings = viewModel::resetSettingsToDefault,
                 onClearCache = viewModel::clearSessionCache,
+                onRemoveBlacklistEntries = viewModel::removeBlacklistEntries,
+                onClearBlacklist = viewModel::clearBlacklist,
                 onDismiss = viewModel::dismissSheet
             )
         }

@@ -8,6 +8,7 @@ import com.sonylink.core.model.OriginalStatus
 import com.sonylink.core.model.PhotoItem
 import com.sonylink.core.settings.AppSettings
 import com.sonylink.core.source.ConnectionCoordinator
+import com.sonylink.data.local.DeletedPhotoEntity
 import com.sonylink.data.local.PhotoRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,18 +27,31 @@ enum class MainTab {
     FAVORITES
 }
 
+enum class ViewerSource {
+    ALBUM,
+    ALBUM_DELETED,
+    FAVORITES
+}
+
+enum class SelectionScope {
+    ALBUM_NORMAL,
+    ALBUM_DELETED,
+    FAVORITES
+}
+
 enum class SheetSection {
     SETTINGS,
-    GUIDE
+    GUIDE,
+    BLACKLIST
 }
 
 data class ViewerContext(
-    val sourceTab: MainTab,
+    val source: ViewerSource,
     val initialPhotoId: String
 )
 
 private data class SelectionState(
-    val isActive: Boolean = false,
+    val scope: SelectionScope? = null,
     val selectedIds: Set<String> = emptySet()
 )
 
@@ -45,9 +59,13 @@ data class SonyLinkUiState(
     val connectionState: ConnectionState,
     val settings: AppSettings = AppSettings(),
     val albumPhotos: List<PhotoItem> = emptyList(),
+    val deletedAlbumPhotos: List<PhotoItem> = emptyList(),
     val favoritePhotos: List<PhotoItem> = emptyList(),
+    val blacklistEntries: List<DeletedPhotoEntity> = emptyList(),
+    val isDeletedSectionExpanded: Boolean = false,
     val activeTab: MainTab = MainTab.ALBUM,
     val isSelectionMode: Boolean = false,
+    val selectionScope: SelectionScope? = null,
     val selectedPhotoIds: Set<String> = emptySet(),
     val viewerContext: ViewerContext? = null,
     val activeSheetSection: SheetSection? = null,
@@ -61,6 +79,7 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val activeTabFlow = MutableStateFlow(MainTab.ALBUM)
+    private val isDeletedSectionExpandedFlow = MutableStateFlow(false)
     private val selectionStateFlow = MutableStateFlow(SelectionState())
     private val viewerContextFlow = MutableStateFlow<ViewerContext?>(null)
     private val activeSheetSectionFlow = MutableStateFlow<SheetSection?>(null)
@@ -69,29 +88,40 @@ class MainViewModel(
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var toastClearJob: Job? = null
+    private var pendingAutoLoadJob: Job? = null
 
     val uiState: StateFlow<SonyLinkUiState> = combine(
         coordinator.connectionState,
         coordinator.settingsRepository.settingsFlow,
         repository.albumPhotosFlow,
-        repository.favoritesFlow,
-        activeTabFlow
-    ) { conn, settings, album, favs, tab ->
+        repository.deletedAlbumPhotosFlow,
+        repository.favoritesFlow
+    ) { conn, settings, album, deletedAlbum, favs ->
         SonyLinkUiState(
             connectionState = conn,
             settings = settings,
             albumPhotos = album,
-            favoritePhotos = favs,
-            activeTab = tab
+            deletedAlbumPhotos = deletedAlbum,
+            favoritePhotos = favs
         )
+    }.combine(repository.blacklistEntriesFlow) { state, blacklist ->
+        state.copy(blacklistEntries = blacklist)
+    }.combine(isDeletedSectionExpandedFlow) { state, expanded ->
+        state.copy(isDeletedSectionExpanded = expanded && state.deletedAlbumPhotos.isNotEmpty())
+    }.combine(activeTabFlow) { state, tab ->
+        state.copy(activeTab = tab)
     }.combine(selectionStateFlow) { state, sel ->
-        val validIds = when (state.activeTab) {
-            MainTab.ALBUM -> state.albumPhotos.map { it.id }.toHashSet()
-            MainTab.FAVORITES -> state.favoritePhotos.map { it.id }.toHashSet()
+        val validIds = when (sel.scope) {
+            SelectionScope.ALBUM_NORMAL -> state.albumPhotos.map { it.id }.toHashSet()
+            SelectionScope.ALBUM_DELETED -> state.deletedAlbumPhotos.map { it.id }.toHashSet()
+            SelectionScope.FAVORITES -> state.favoritePhotos.map { it.id }.toHashSet()
+            null -> emptySet()
         }
+        val active = sel.scope != null && validIds.isNotEmpty()
         state.copy(
-            isSelectionMode = sel.isActive && validIds.isNotEmpty(),
-            selectedPhotoIds = sel.selectedIds.intersect(validIds)
+            isSelectionMode = active,
+            selectionScope = if (active) sel.scope else null,
+            selectedPhotoIds = if (active) sel.selectedIds.intersect(validIds) else emptySet()
         )
     }.combine(viewerContextFlow) { state, viewer ->
         state.copy(viewerContext = viewer)
@@ -129,31 +159,41 @@ class MainViewModel(
         }
     }
 
-    fun enterSelectionMode(initialPhotoId: String) {
+    fun toggleDeletedSectionExpanded() {
+        val next = !isDeletedSectionExpandedFlow.value
+        isDeletedSectionExpandedFlow.value = next
+        if (!next && selectionStateFlow.value.scope == SelectionScope.ALBUM_DELETED) {
+            exitSelectionMode()
+        }
+    }
+
+    fun enterSelectionMode(scope: SelectionScope, initialPhotoId: String) {
         selectionStateFlow.value = SelectionState(
-            isActive = true,
+            scope = scope,
             selectedIds = setOf(initialPhotoId)
         )
     }
 
     fun togglePhotoSelection(photoId: String) {
         selectionStateFlow.update { current ->
+            if (current.scope == null) return@update current
             val next = if (photoId in current.selectedIds) {
                 current.selectedIds - photoId
             } else {
                 current.selectedIds + photoId
             }
-            current.copy(isActive = true, selectedIds = next)
+            current.copy(selectedIds = next)
         }
     }
 
-    fun toggleSelectAllCurrentTab() {
-        val currentList = currentTabPhotos()
+    fun toggleSelectAllInSelectionScope() {
+        val scope = selectionStateFlow.value.scope ?: return
+        val currentList = photosForScope(scope)
         if (currentList.isEmpty()) return
         val allIds = currentList.map { it.id }.toSet()
         selectionStateFlow.update { current ->
             val next = if (current.selectedIds.containsAll(allIds)) emptySet() else allIds
-            current.copy(isActive = true, selectedIds = next)
+            current.copy(selectedIds = next)
         }
     }
 
@@ -161,58 +201,153 @@ class MainViewModel(
         selectionStateFlow.value = SelectionState()
     }
 
-    fun deleteSelectedPhotos() {
-        val tab = activeTabFlow.value
+    fun softDeleteSelectedAlbumPhotos() {
         val selectedIds = uiState.value.selectedPhotoIds
         if (selectedIds.isEmpty()) return
-        val targets = currentTabPhotos().filter { it.id in selectedIds }
+        val targets = uiState.value.albumPhotos.filter { it.id in selectedIds }
         if (targets.isEmpty()) {
             exitSelectionMode()
             return
         }
 
         viewModelScope.launch {
-            val res = when (tab) {
-                MainTab.ALBUM -> repository.deleteAlbumPhotos(targets)
-                MainTab.FAVORITES -> repository.deleteFavoritePhotos(targets)
+            val res = repository.softDeleteAlbumPhotos(targets)
+            exitSelectionMode()
+            res.onSuccess { count ->
+                showToast("已移至「已删除」 $count 张照片")
+            }.onFailure { err ->
+                showToast(err.message ?: "移至已删除失败")
             }
+        }
+    }
+
+    fun restoreSelectedDeletedPhotos() {
+        val selectedIds = uiState.value.selectedPhotoIds
+        if (selectedIds.isEmpty()) return
+        val targets = uiState.value.deletedAlbumPhotos.filter { it.id in selectedIds }
+        if (targets.isEmpty()) {
+            exitSelectionMode()
+            return
+        }
+
+        viewModelScope.launch {
+            val res = repository.restoreDeletedPhotos(targets)
+            exitSelectionMode()
+            res.onSuccess { count ->
+                showToast("已恢复 $count 张照片")
+            }.onFailure { err ->
+                showToast(err.message ?: "恢复失败")
+            }
+        }
+    }
+
+    fun permanentlyDeleteSelectedDeletedPhotos() {
+        val selectedIds = uiState.value.selectedPhotoIds
+        if (selectedIds.isEmpty()) return
+        val targets = uiState.value.deletedAlbumPhotos.filter { it.id in selectedIds }
+        if (targets.isEmpty()) {
+            exitSelectionMode()
+            return
+        }
+
+        viewModelScope.launch {
+            val res = repository.permanentlyDeleteAlbumPhotos(targets)
             exitSelectionMode()
             res.onSuccess { count ->
                 refreshCacheSize()
-                val msg = if (tab == MainTab.FAVORITES) {
-                    "已从收藏夹删除 $count 张照片"
-                } else {
-                    "已删除 $count 张照片"
-                }
-                showToast(msg)
+                showToast("已彻底删除 $count 张照片")
+            }.onFailure { err ->
+                showToast(err.message ?: "彻底删除失败")
+            }
+        }
+    }
+
+    fun deleteSelectedFavoritePhotos() {
+        val selectedIds = uiState.value.selectedPhotoIds
+        if (selectedIds.isEmpty()) return
+        val targets = uiState.value.favoritePhotos.filter { it.id in selectedIds }
+        if (targets.isEmpty()) {
+            exitSelectionMode()
+            return
+        }
+
+        viewModelScope.launch {
+            val res = repository.deleteFavoritePhotos(targets)
+            exitSelectionMode()
+            res.onSuccess { count ->
+                refreshCacheSize()
+                showToast("已从收藏夹删除 $count 张照片")
             }.onFailure { err ->
                 showToast(err.message ?: "批量删除失败")
             }
         }
     }
 
-    fun deleteSinglePhoto(sourceTab: MainTab, photo: PhotoItem) {
+    fun softDeleteSinglePhoto(photo: PhotoItem) {
         viewModelScope.launch {
-            val res = when (sourceTab) {
-                MainTab.ALBUM -> repository.deleteAlbumPhotos(listOf(photo))
-                MainTab.FAVORITES -> repository.deleteFavoritePhotos(listOf(photo))
-            }
-            res.onSuccess {
-                refreshCacheSize()
-                val msg = if (sourceTab == MainTab.FAVORITES) {
-                    "已从收藏夹删除 · ${photo.fileName}"
-                } else {
-                    "已删除 · ${photo.fileName}"
-                }
-                showToast(msg)
+            repository.softDeleteAlbumPhotos(listOf(photo)).onSuccess {
+                showToast("已移至「已删除」 · ${photo.fileName}")
             }.onFailure { err ->
                 showToast(err.message ?: "删除失败")
             }
         }
     }
 
-    fun openViewer(tab: MainTab, photoId: String) {
-        viewerContextFlow.value = ViewerContext(sourceTab = tab, initialPhotoId = photoId)
+    fun restoreSinglePhoto(photo: PhotoItem) {
+        viewModelScope.launch {
+            repository.restoreDeletedPhotos(listOf(photo)).onSuccess {
+                showToast("已恢复 · ${photo.fileName}")
+            }.onFailure { err ->
+                showToast(err.message ?: "恢复失败")
+            }
+        }
+    }
+
+    fun permanentlyDeleteSinglePhoto(photo: PhotoItem) {
+        viewModelScope.launch {
+            repository.permanentlyDeleteAlbumPhotos(listOf(photo)).onSuccess {
+                refreshCacheSize()
+                showToast("已彻底删除 · ${photo.fileName}")
+            }.onFailure { err ->
+                showToast(err.message ?: "彻底删除失败")
+            }
+        }
+    }
+
+    fun deleteSingleFavoritePhoto(photo: PhotoItem) {
+        viewModelScope.launch {
+            repository.deleteFavoritePhotos(listOf(photo)).onSuccess {
+                refreshCacheSize()
+                showToast("已从收藏夹删除 · ${photo.fileName}")
+            }.onFailure { err ->
+                showToast(err.message ?: "删除失败")
+            }
+        }
+    }
+
+    fun removeBlacklistEntries(ids: List<String>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            repository.removeBlacklistEntries(ids).onSuccess { count ->
+                showToast("已从黑名单移除 $count 项")
+            }.onFailure { err ->
+                showToast(err.message ?: "移除黑名单失败")
+            }
+        }
+    }
+
+    fun clearBlacklist() {
+        viewModelScope.launch {
+            repository.clearBlacklist().onSuccess {
+                showToast("已清空黑名单")
+            }.onFailure { err ->
+                showToast(err.message ?: "清空黑名单失败")
+            }
+        }
+    }
+
+    fun openViewer(source: ViewerSource, photoId: String) {
+        viewerContextFlow.value = ViewerContext(source = source, initialPhotoId = photoId)
     }
 
     fun closeViewer() {
@@ -249,6 +384,18 @@ class MainViewModel(
     fun retryConnection() {
         coordinator.manualRetryScan()
         showToast("已刷新相机连接检测")
+    }
+
+    fun autoLoadOriginal(photo: PhotoItem) {
+        if (photo.originalStatus != OriginalStatus.NOT_DOWNLOADED || photo.mtpObjectHandle == null) {
+            return
+        }
+        pendingAutoLoadJob?.cancel()
+        pendingAutoLoadJob = viewModelScope.launch {
+            repository.loadOriginal(photo).onSuccess {
+                refreshCacheSize()
+            }
+        }
     }
 
     fun loadOriginal(photo: PhotoItem) {
@@ -308,10 +455,11 @@ class MainViewModel(
         }
     }
 
-    private fun currentTabPhotos(): List<PhotoItem> {
-        return when (activeTabFlow.value) {
-            MainTab.ALBUM -> uiState.value.albumPhotos
-            MainTab.FAVORITES -> uiState.value.favoritePhotos
+    private fun photosForScope(scope: SelectionScope): List<PhotoItem> {
+        return when (scope) {
+            SelectionScope.ALBUM_NORMAL -> uiState.value.albumPhotos
+            SelectionScope.ALBUM_DELETED -> uiState.value.deletedAlbumPhotos
+            SelectionScope.FAVORITES -> uiState.value.favoritePhotos
         }
     }
 

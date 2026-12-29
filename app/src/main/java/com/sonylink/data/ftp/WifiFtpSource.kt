@@ -9,6 +9,8 @@ import com.sonylink.data.cache.CacheQuotaManager
 import com.sonylink.data.exif.ExifParser
 import com.sonylink.data.local.CachedPhotoDao
 import com.sonylink.data.local.CachedPhotoEntity
+import com.sonylink.data.local.DeletedPhotoDao
+import com.sonylink.data.local.DeletedPhotoEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,18 +22,21 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import kotlin.math.max
 
 /**
  * Wireless FTP CameraSource backed by [EmbeddedFtpServer].
  *
  * Uses event-driven `STOR` completion (0ms arrival, zero risk of half-written corrupted JPEGs)
- * rather than directory polling.
+ * rather than directory polling. Soft-deleted and re-uploaded blacklisted photos remain stored so
+ * [com.sonylink.data.local.PhotoRepository] routes them into the collapsible 「已删除」 section.
  */
 class WifiFtpSource(
     val ftpServer: EmbeddedFtpServer,
     private val cacheManager: CacheQuotaManager,
-    private val cachedPhotoDao: CachedPhotoDao
+    private val cachedPhotoDao: CachedPhotoDao,
+    private val deletedPhotoDao: DeletedPhotoDao
 ) : CameraSource {
 
     override val transportType: TransportType = TransportType.WIFI_FTP
@@ -47,10 +52,32 @@ class WifiFtpSource(
 
     suspend fun loadCachedPhotos() = withContext(Dispatchers.IO) {
         val cached = cachedPhotoDao.getAll()
-            .map { it.toPhotoItem() }
-            .filter { item ->
-                val p = item.bestDisplayPath
-                p != null && File(p).exists()
+            .mapNotNull { entity ->
+                val item = entity.toPhotoItem()
+                val validOrig = item.originalPath?.let(::File)?.takeIf { CacheQuotaManager.isValidJpegFile(it) }
+                val validThumb = item.thumbnailPath?.let(::File)?.takeIf { CacheQuotaManager.isValidJpegFile(it) }
+
+                val healedThumbPath = when {
+                    validThumb != null -> validThumb.absolutePath
+                    validOrig != null -> {
+                        val thumbFile = cacheManager.thumbFileFor(item.id)
+                        if (cacheManager.generateThumbnail(validOrig, thumbFile)) {
+                            thumbFile.absolutePath
+                        } else {
+                            validOrig.absolutePath
+                        }
+                    }
+                    else -> null
+                }
+
+                if (healedThumbPath == null && validOrig == null) {
+                    null
+                } else {
+                    item.copy(
+                        thumbnailPath = healedThumbPath,
+                        originalPath = validOrig?.absolutePath
+                    )
+                }
             }
         if (cached.isNotEmpty() && _photosFlow.value.isEmpty()) {
             _photosFlow.value = cached
@@ -84,7 +111,7 @@ class WifiFtpSource(
         // In FTP mode, the file pushed by the camera is already stored locally.
         val path = photo.originalPath ?: photo.thumbnailPath
         val file = path?.let { File(it) }
-        return if (file != null && file.exists()) {
+        return if (file != null && CacheQuotaManager.isValidJpegFile(file)) {
             Result.success(file)
         } else {
             Result.failure(IllegalStateException("本地无线缓存文件不存在"))
@@ -93,8 +120,21 @@ class WifiFtpSource(
 
     override suspend fun deletePhotos(photos: List<PhotoItem>): Int = withContext(Dispatchers.IO) {
         if (photos.isEmpty()) return@withContext 0
+        val now = System.currentTimeMillis()
         val ids = photos.map { it.id }.toSet()
         val favRoot = runCatching { cacheManager.favoritesDir.canonicalPath }.getOrDefault("")
+
+        val deletedRecords = photos.map { photo ->
+            DeletedPhotoEntity(
+                id = photo.id,
+                fileName = photo.fileName,
+                fileSizeBytes = photo.fileSizeBytes,
+                deletedAtEpochMs = now
+            )
+        }
+        deletedRecords.chunked(500).forEach { chunk ->
+            deletedPhotoDao.upsertAll(chunk)
+        }
 
         for (photo in photos) {
             listOfNotNull(photo.originalPath, photo.thumbnailPath).distinct().forEach { path ->
@@ -158,7 +198,13 @@ class WifiFtpSource(
         cachedPhotoDao.upsert(CachedPhotoEntity.fromPhotoItem(item))
         _receivedCountThisSession.update { it + 1 }
         _photosFlow.update { current ->
-            listOf(item) + current.filterNot { it.id == item.id }
+            val nameKey = item.fileName.trim().uppercase(Locale.US)
+            listOf(item) + current.filterNot { existing ->
+                existing.id == item.id ||
+                    (item.fileSizeBytes > 0L &&
+                        existing.fileSizeBytes == item.fileSizeBytes &&
+                        existing.fileName.trim().uppercase(Locale.US) == nameKey)
+            }
         }
 
         cacheManager.enforceQuota()

@@ -33,12 +33,18 @@ class PhotoRepository(
     private val coordinator: ConnectionCoordinator,
     private val cacheManager: CacheQuotaManager,
     private val favoriteDao: FavoriteDao,
-    private val cachedPhotoDao: CachedPhotoDao
+    private val cachedPhotoDao: CachedPhotoDao,
+    private val deletedPhotoDao: DeletedPhotoDao
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val favoriteEntitiesFlow = favoriteDao.observeAll()
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    private val deletedEntitiesFlow = deletedPhotoDao.observeAll()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val blacklistEntriesFlow: StateFlow<List<DeletedPhotoEntity>> = deletedEntitiesFlow
 
     val favoritesFlow: StateFlow<List<PhotoItem>> = favoriteEntitiesFlow
         .map { list -> list.map { it.toPhotoItem() } }
@@ -46,10 +52,46 @@ class PhotoRepository(
 
     val albumPhotosFlow: StateFlow<List<PhotoItem>> = combine(
         coordinator.activePhotosFlow,
-        favoriteEntitiesFlow
-    ) { albumList, favList ->
+        favoriteEntitiesFlow,
+        deletedEntitiesFlow
+    ) { albumList, favList, deletedList ->
+        val deletedSnapshot = DeletedPhotoFilter.fromEntities(deletedList)
+        val normalPhotos = albumList.filterNot { photo ->
+            deletedSnapshot.isDeleted(photo.id, photo.fileName, photo.fileSizeBytes)
+        }
+        mergeFavoriteFlags(normalPhotos, favList)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val deletedAlbumPhotosFlow: StateFlow<List<PhotoItem>> = combine(
+        coordinator.activePhotosFlow,
+        favoriteEntitiesFlow,
+        deletedEntitiesFlow
+    ) { albumList, favList, deletedList ->
+        if (deletedList.isEmpty()) return@combine emptyList()
+        val deletedSnapshot = DeletedPhotoFilter.fromEntities(deletedList)
+        val deletedById = deletedList.associateBy { it.id }
+        val deletedByNameSize = deletedList
+            .filter { it.fileSizeBytes > 0L }
+            .associateBy { it.fileName.trim().uppercase(java.util.Locale.US) to it.fileSizeBytes }
+
+        val matched = albumList.filter { photo ->
+            deletedSnapshot.isDeleted(photo.id, photo.fileName, photo.fileSizeBytes)
+        }.sortedWith(
+            compareByDescending<PhotoItem> { photo ->
+                deletedById[photo.id]?.deletedAtEpochMs
+                    ?: deletedByNameSize[photo.fileName.trim().uppercase(java.util.Locale.US) to photo.fileSizeBytes]?.deletedAtEpochMs
+                    ?: 0L
+            }.thenByDescending { it.capturedEpochMs }
+        )
+        mergeFavoriteFlags(matched, favList)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    private fun mergeFavoriteFlags(
+        photos: List<PhotoItem>,
+        favList: List<FavoriteEntity>
+    ): List<PhotoItem> {
         val favMap = favList.associateBy { it.id }
-        albumList.map { photo ->
+        return photos.map { photo ->
             val fav = favMap[photo.id]
             if (fav != null) {
                 val quality = runCatching { FavoriteQuality.valueOf(fav.quality) }
@@ -59,7 +101,7 @@ class PhotoRepository(
                 photo.copy(isFavorite = false, favoriteQuality = null)
             }
         }
-    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+    }
 
     suspend fun toggleFavorite(photo: PhotoItem): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
@@ -182,9 +224,61 @@ class PhotoRepository(
 
     suspend fun getSessionCacheBytes(): Long = cacheManager.getSessionCacheBytes()
 
-    suspend fun deleteAlbumPhotos(photos: List<PhotoItem>): Result<Int> = withContext(Dispatchers.IO) {
+    suspend fun softDeleteAlbumPhotos(photos: List<PhotoItem>): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            coordinator.deleteAlbumPhotos(photos)
+            if (photos.isEmpty()) return@runCatching 0
+            val now = System.currentTimeMillis()
+            val records = photos.distinctBy { it.id }.map { photo ->
+                DeletedPhotoEntity(
+                    id = photo.id,
+                    fileName = photo.fileName,
+                    fileSizeBytes = photo.fileSizeBytes,
+                    deletedAtEpochMs = now
+                )
+            }
+            records.chunked(500).forEach { chunk ->
+                deletedPhotoDao.upsertAll(chunk)
+            }
+            records.size
+        }
+    }
+
+    suspend fun permanentlyDeleteAlbumPhotos(photos: List<PhotoItem>): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            coordinator.permanentlyDeleteAlbumPhotos(photos)
+        }
+    }
+
+    suspend fun restoreDeletedPhotos(photos: List<PhotoItem>): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (photos.isEmpty()) return@runCatching 0
+            val entities = deletedPhotoDao.getAll()
+            val matchingIds = DeletedPhotoFilter.findMatchingIds(photos, entities)
+            val idsToDelete = matchingIds.ifEmpty { photos.map { it.id }.distinct() }
+            idsToDelete.chunked(500).forEach { chunk ->
+                deletedPhotoDao.deleteByIds(chunk)
+            }
+            coordinator.onBlacklistChanged(idsToDelete.toSet())
+            photos.size
+        }
+    }
+
+    suspend fun removeBlacklistEntries(ids: List<String>): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (ids.isEmpty()) return@runCatching 0
+            val distinctIds = ids.distinct()
+            distinctIds.chunked(500).forEach { chunk ->
+                deletedPhotoDao.deleteByIds(chunk)
+            }
+            coordinator.onBlacklistChanged(distinctIds.toSet())
+            distinctIds.size
+        }
+    }
+
+    suspend fun clearBlacklist(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            deletedPhotoDao.clearAll()
+            coordinator.onBlacklistChanged(null)
         }
     }
 

@@ -25,23 +25,25 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.dp
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -63,43 +65,57 @@ private data class HighResRegionTile(
 /**
  * Color-managed, subsampling tile-based zoomable image viewer for 33MP (7008x4672) Sony A7C II JPEGs.
  *
+ * - State ([baseImage], [scale], [offsetX], [offsetY]) and gesture detectors are keyed on stable
+ *   [photoId] rather than [imagePath] so seamless thumbnail -> original upgrades never flash black,
+ *   reset zoom, or interrupt an active touch gesture.
  * - Preserves embedded ICC ColorSpace (sRGB / Display P3 / AdobeRGB) via Android native BitmapFactory.
  * - Base layer decodes a fast screen-sized overview (~8MB) for zero-lag swiping.
- * - When zoomed in (> 1.2f) on a full-resolution JPEG, uses [BitmapRegionDecoder] to decode ONLY
+ * - When zoomed in (> 1.18f) on a full-resolution JPEG, uses [BitmapRegionDecoder] to decode ONLY
  *   the visible viewport at true 1:1 pixel fidelity without OutOfMemoryError.
- * - Passes single-finger horizontal drags through to HorizontalPager when at 1x scale.
+ * - At 1x scale, horizontal drags pass through to HorizontalPager while vertical drags stream 1:1
+ *   finger deltas and release velocity for the native Gallery-style EXIF sheet.
  */
 @Composable
 fun TiledHighResImage(
+    photoId: String,
     imagePath: String?,
     doubleTapZoomScale: Float = 2.6f,
+    isExifSheetOpen: Boolean = false,
     onSingleTap: () -> Unit,
-    onSwipeUp: () -> Unit = {},
-    onSwipeDown: () -> Unit = {},
+    onVerticalDragDelta: (deltaUpPx: Float) -> Unit = {},
+    onVerticalDragEnd: (upwardVelocityPxPerSec: Float) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
-    val verticalSwipeThresholdPx = with(LocalDensity.current) { 38.dp.toPx() }
-    val axisLockSlopPx = with(LocalDensity.current) { 14.dp.toPx() }
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+
+    val currentDoubleTapZoom by rememberUpdatedState(doubleTapZoomScale)
+    val currentIsExifOpen by rememberUpdatedState(isExifSheetOpen)
+    val currentOnSingleTap by rememberUpdatedState(onSingleTap)
+    val currentOnVerticalDragDelta by rememberUpdatedState(onVerticalDragDelta)
+    val currentOnVerticalDragEnd by rememberUpdatedState(onVerticalDragEnd)
+
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
-    var baseImage by remember(imagePath) { mutableStateOf<BaseDecodedImage?>(null) }
-    var highResTile by remember(imagePath) { mutableStateOf<HighResRegionTile?>(null) }
+    var baseImage by remember(photoId) { mutableStateOf<BaseDecodedImage?>(null) }
+    var highResTile by remember(photoId) { mutableStateOf<HighResRegionTile?>(null) }
 
-    var scale by remember(imagePath) { mutableFloatStateOf(1f) }
-    var offsetX by remember(imagePath) { mutableFloatStateOf(0f) }
-    var offsetY by remember(imagePath) { mutableFloatStateOf(0f) }
+    var scale by remember(photoId) { mutableFloatStateOf(1f) }
+    var offsetX by remember(photoId) { mutableFloatStateOf(0f) }
+    var offsetY by remember(photoId) { mutableFloatStateOf(0f) }
 
-    // Load overview bitmap whenever imagePath changes (e.g. seamless upgrade from thumbnail -> original!)
-    LaunchedEffect(imagePath) {
+    // Decode overview whenever imagePath changes; keep previous baseImage on screen until new one is ready
+    LaunchedEffect(photoId, imagePath) {
         highResTile = null
         val path = imagePath ?: return@LaunchedEffect
         val decoded = withContext(Dispatchers.IO) {
             decodeBaseOverview(File(path))
         }
-        baseImage = decoded
+        if (decoded != null) {
+            baseImage = decoded
+        }
     }
 
-    DisposableEffect(imagePath) {
+    DisposableEffect(photoId) {
         onDispose {
             highResTile = null
             baseImage = null
@@ -107,7 +123,7 @@ fun TiledHighResImage(
     }
 
     // Debounced 1:1 high-res viewport region decoding when zoomed in on a high-res file
-    LaunchedEffect(imagePath, baseImage, scale, offsetX, offsetY, containerSize) {
+    LaunchedEffect(photoId, imagePath, baseImage, scale, offsetX, offsetY, containerSize) {
         val base = baseImage ?: return@LaunchedEffect
         val path = imagePath ?: return@LaunchedEffect
         if (containerSize.width <= 0 || containerSize.height <= 0) return@LaunchedEffect
@@ -118,7 +134,6 @@ fun TiledHighResImage(
             return@LaunchedEffect
         }
 
-        // Wait briefly for pinch/pan gesture to settle so interaction stays 120fps
         delay(85L)
 
         val tile = withContext(Dispatchers.IO) {
@@ -158,12 +173,16 @@ fun TiledHighResImage(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it }
-            .pointerInput(imagePath) {
+            .pointerInput(photoId) {
                 detectTapGestures(
-                    onTap = { onSingleTap() },
+                    onTap = { currentOnSingleTap() },
                     onDoubleTap = { tapPos ->
+                        if (currentIsExifOpen) {
+                            currentOnSingleTap()
+                            return@detectTapGestures
+                        }
                         val startScale = scale
-                        val targetScale = if (startScale > 1.2f) 1f else doubleTapZoomScale.coerceIn(1.5f, 4.5f)
+                        val targetScale = if (startScale > 1.2f) 1f else currentDoubleTapZoom.coerceIn(1.5f, 4.5f)
                         val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
                         val targetOffset = if (targetScale == 1f) {
                             Offset.Zero
@@ -185,19 +204,27 @@ fun TiledHighResImage(
                     }
                 )
             }
-            .pointerInput(imagePath) {
+            .pointerInput(photoId) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+
                     var unzoomedDx = 0f
                     var unzoomedDy = 0f
-                    var lockedHorizontal = false
-                    var verticalSwipeFired = false
+                    // 0 = undecided, 1 = horizontal (pager), 2 = vertical (EXIF sheet), 3 = zoomed/multi
+                    var lockedAxis = 0
 
                     do {
                         val event = awaitPointerEvent()
                         val pointerCount = event.changes.count { it.pressed }
+                        val activeChange = event.changes.firstOrNull { it.pressed }
+
                         if (pointerCount >= 2) {
-                            verticalSwipeFired = true
+                            if (lockedAxis == 2) {
+                                currentOnVerticalDragEnd(0f)
+                            }
+                            lockedAxis = 3
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
                             val centroid = event.calculateCentroid(useCurrent = false)
@@ -218,43 +245,58 @@ fun TiledHighResImage(
                             offsetY = clamped.y
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         } else if (pointerCount == 1 && scale > 1.02f) {
+                            if (lockedAxis == 2) {
+                                currentOnVerticalDragEnd(0f)
+                            }
+                            lockedAxis = 3
                             val panChange = event.calculatePan()
                             val next = clampOffset(scale, offsetX + panChange.x, offsetY + panChange.y)
-                            val movedHorizontally = kotlin.math.abs(next.x - offsetX) > 0.5f
-                            val verticalDominant = kotlin.math.abs(panChange.y) > kotlin.math.abs(panChange.x)
+                            val movedHorizontally = abs(next.x - offsetX) > 0.5f
+                            val verticalDominant = abs(panChange.y) > abs(panChange.x)
                             offsetX = next.x
                             offsetY = next.y
-                            // Only consume single-finger drag if image actually panned or drag is vertical;
-                            // when pinned at left/right edge, let HorizontalPager smoothly swipe to next photo!
                             if (movedHorizontally || verticalDominant) {
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         } else if (pointerCount == 1 && scale <= 1.02f) {
-                            // At 1x fit-screen scale: horizontal drag belongs to HorizontalPager,
-                            // while upward/downward vertical swipe opens/closes EXIF shooting info like Android Gallery.
                             val panChange = event.calculatePan()
-                            unzoomedDx += panChange.x
-                            unzoomedDy += panChange.y
-                            val absX = kotlin.math.abs(unzoomedDx)
-                            val absY = kotlin.math.abs(unzoomedDy)
+                            if (activeChange != null) {
+                                velocityTracker.addPosition(activeChange.uptimeMillis, activeChange.position)
+                            }
 
-                            if (!lockedHorizontal && !verticalSwipeFired) {
-                                if (absX > axisLockSlopPx && absX >= absY) {
-                                    lockedHorizontal = true
-                                } else if (absY > verticalSwipeThresholdPx && absY > absX * 1.3f) {
-                                    verticalSwipeFired = true
-                                    if (unzoomedDy < 0f) {
-                                        onSwipeUp()
-                                    } else {
-                                        onSwipeDown()
+                            when (lockedAxis) {
+                                0 -> {
+                                    unzoomedDx += panChange.x
+                                    unzoomedDy += panChange.y
+                                    val absX = abs(unzoomedDx)
+                                    val absY = abs(unzoomedDy)
+
+                                    if (absX > touchSlop && absX >= absY) {
+                                        lockedAxis = 1
+                                    } else if (absY > touchSlop && absY > absX) {
+                                        val draggingUp = unzoomedDy < 0f
+                                        if (draggingUp || currentIsExifOpen) {
+                                            lockedAxis = 2
+                                            currentOnVerticalDragDelta(-unzoomedDy)
+                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    }
+                                }
+
+                                2 -> {
+                                    if (panChange.y != 0f) {
+                                        currentOnVerticalDragDelta(-panChange.y)
                                     }
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
-                            } else if (verticalSwipeFired) {
-                                event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         }
                     } while (event.changes.any { it.pressed })
+
+                    if (lockedAxis == 2) {
+                        val velocityUp = -velocityTracker.calculateVelocity().y
+                        currentOnVerticalDragEnd(velocityUp)
+                    }
                 }
             }
     ) {

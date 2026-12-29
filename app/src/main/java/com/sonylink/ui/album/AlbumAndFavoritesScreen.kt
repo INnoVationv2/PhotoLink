@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -30,7 +31,10 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -61,8 +65,11 @@ import com.sonylink.core.model.ConnectionState
 import com.sonylink.core.model.FavoriteQuality
 import com.sonylink.core.model.OriginalStatus
 import com.sonylink.core.model.PhotoItem
+import com.sonylink.data.cache.CacheQuotaManager
 import com.sonylink.ui.MainTab
+import com.sonylink.ui.SelectionScope
 import com.sonylink.ui.SonyLinkUiState
+import com.sonylink.ui.ViewerSource
 import com.sonylink.ui.theme.SlateColors
 import com.sonylink.ui.theme.SlateDeleteConfirmDialog
 import com.sonylink.ui.theme.horizontalSafeCutoutPadding
@@ -74,12 +81,16 @@ import java.io.File
 fun AlbumAndFavoritesScreen(
     uiState: SonyLinkUiState,
     onSelectTab: (MainTab) -> Unit,
-    onPhotoClick: (MainTab, String) -> Unit,
-    onEnterSelectionMode: (String) -> Unit,
+    onPhotoClick: (ViewerSource, String) -> Unit,
+    onToggleDeletedSection: () -> Unit,
+    onEnterSelectionMode: (SelectionScope, String) -> Unit,
     onTogglePhotoSelection: (String) -> Unit,
     onToggleSelectAll: () -> Unit,
     onExitSelectionMode: () -> Unit,
-    onDeleteSelectedPhotos: () -> Unit,
+    onSoftDeleteSelectedPhotos: () -> Unit,
+    onRestoreSelectedDeletedPhotos: () -> Unit,
+    onPermanentDeleteSelectedDeletedPhotos: () -> Unit,
+    onDeleteSelectedFavoritePhotos: () -> Unit,
     onOpenGuideSheet: () -> Unit,
     onOpenSettingsSheet: () -> Unit,
     onRetryConnection: () -> Unit
@@ -90,21 +101,29 @@ fun AlbumAndFavoritesScreen(
 
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
-    val currentPhotos = when (uiState.activeTab) {
-        MainTab.ALBUM -> uiState.albumPhotos
-        MainTab.FAVORITES -> uiState.favoritePhotos
+    val selectionScope = uiState.selectionScope
+    val currentScopePhotos = when (selectionScope) {
+        SelectionScope.ALBUM_NORMAL -> uiState.albumPhotos
+        SelectionScope.ALBUM_DELETED -> uiState.deletedAlbumPhotos
+        SelectionScope.FAVORITES -> uiState.favoritePhotos
+        null -> emptyList()
     }
-    val allSelected = currentPhotos.isNotEmpty() &&
-        uiState.selectedPhotoIds.size == currentPhotos.size
+    val allSelected = currentScopePhotos.isNotEmpty() &&
+        uiState.selectedPhotoIds.size == currentScopePhotos.size
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(SlateColors.BgPrimary)
     ) {
-        if (uiState.isSelectionMode) {
+        if (uiState.isSelectionMode && selectionScope != null) {
             SlateSelectionTopBar(
                 selectedCount = uiState.selectedPhotoIds.size,
+                scopeLabel = when (selectionScope) {
+                    SelectionScope.ALBUM_DELETED -> "已删除"
+                    SelectionScope.FAVORITES -> "收藏夹"
+                    SelectionScope.ALBUM_NORMAL -> null
+                },
                 allSelected = allSelected,
                 onToggleSelectAll = onToggleSelectAll,
                 onCancelSelection = onExitSelectionMode
@@ -124,21 +143,24 @@ fun AlbumAndFavoritesScreen(
         ) {
             when (uiState.activeTab) {
                 MainTab.ALBUM -> {
-                    if (uiState.albumPhotos.isEmpty()) {
+                    if (uiState.albumPhotos.isEmpty() && uiState.deletedAlbumPhotos.isEmpty()) {
                         EmptyAlbumGuideCard(
                             connectionState = uiState.connectionState,
                             onOpenSetupSheet = onOpenGuideSheet,
                             onRetryConnection = onRetryConnection
                         )
                     } else {
-                        PhotoGrid(
-                            photos = uiState.albumPhotos,
+                        AlbumWithDeletedGrid(
+                            normalPhotos = uiState.albumPhotos,
+                            deletedPhotos = uiState.deletedAlbumPhotos,
+                            isDeletedExpanded = uiState.isDeletedSectionExpanded,
                             columns = uiState.settings.gridColumns,
-                            isSelectionMode = uiState.isSelectionMode,
+                            selectionScope = selectionScope,
                             selectedPhotoIds = uiState.selectedPhotoIds,
                             showFilenameFooter = uiState.settings.showFileNameInAlbumGrid,
-                            showFavoriteQualityTag = false,
-                            onPhotoClick = { photo -> onPhotoClick(MainTab.ALBUM, photo.id) },
+                            onToggleDeletedExpanded = onToggleDeletedSection,
+                            onNormalPhotoClick = { photo -> onPhotoClick(ViewerSource.ALBUM, photo.id) },
+                            onDeletedPhotoClick = { photo -> onPhotoClick(ViewerSource.ALBUM_DELETED, photo.id) },
                             onEnterSelectionMode = onEnterSelectionMode,
                             onTogglePhotoSelection = onTogglePhotoSelection
                         )
@@ -152,12 +174,12 @@ fun AlbumAndFavoritesScreen(
                         PhotoGrid(
                             photos = uiState.favoritePhotos,
                             columns = uiState.settings.gridColumns,
-                            isSelectionMode = uiState.isSelectionMode,
+                            isSelectionMode = selectionScope == SelectionScope.FAVORITES,
                             selectedPhotoIds = uiState.selectedPhotoIds,
                             showFilenameFooter = true,
                             showFavoriteQualityTag = true,
-                            onPhotoClick = { photo -> onPhotoClick(MainTab.FAVORITES, photo.id) },
-                            onEnterSelectionMode = onEnterSelectionMode,
+                            onPhotoClick = { photo -> onPhotoClick(ViewerSource.FAVORITES, photo.id) },
+                            onEnterSelectionMode = { id -> onEnterSelectionMode(SelectionScope.FAVORITES, id) },
                             onTogglePhotoSelection = onTogglePhotoSelection
                         )
                     }
@@ -165,11 +187,13 @@ fun AlbumAndFavoritesScreen(
             }
         }
 
-        if (uiState.isSelectionMode) {
+        if (uiState.isSelectionMode && selectionScope != null) {
             SlateBatchActionBar(
+                selectionScope = selectionScope,
                 selectedCount = uiState.selectedPhotoIds.size,
-                isFavoritesTab = uiState.activeTab == MainTab.FAVORITES,
-                onDeleteClick = {
+                onSoftDeleteClick = onSoftDeleteSelectedPhotos,
+                onRestoreClick = onRestoreSelectedDeletedPhotos,
+                onPermanentOrFavoriteDeleteClick = {
                     if (uiState.selectedPhotoIds.isNotEmpty()) {
                         showBatchDeleteConfirm = true
                     }
@@ -185,20 +209,24 @@ fun AlbumAndFavoritesScreen(
         }
     }
 
-    if (showBatchDeleteConfirm) {
+    if (showBatchDeleteConfirm && selectionScope != null) {
         val count = uiState.selectedPhotoIds.size
-        val isFav = uiState.activeTab == MainTab.FAVORITES
+        val isFav = selectionScope == SelectionScope.FAVORITES
         SlateDeleteConfirmDialog(
-            title = if (isFav) "从收藏夹删除 $count 张照片？" else "删除选中的 $count 张照片？",
+            title = if (isFav) "从收藏夹删除 $count 张照片？" else "彻底删除选中的 $count 张照片？",
             description = if (isFav) {
                 "所选照片将从本地离线收藏夹中永久移除"
             } else {
-                "所选照片将从当前相册与本地缓存中移除（已单独收藏的照片不受影响）"
+                "将清除本地缓存并保留在黑名单中；若相机仍保留这些文件，下次连接会直接归入「已删除」栏（已收藏副本不受影响）"
             },
-            confirmLabel = "删除 ($count)",
+            confirmLabel = if (isFav) "删除 ($count)" else "彻底删除 ($count)",
             onConfirm = {
                 showBatchDeleteConfirm = false
-                onDeleteSelectedPhotos()
+                if (isFav) {
+                    onDeleteSelectedFavoritePhotos()
+                } else {
+                    onPermanentDeleteSelectedDeletedPhotos()
+                }
             },
             onDismiss = { showBatchDeleteConfirm = false }
         )
@@ -287,6 +315,7 @@ private fun SlateTopBar(
 @Composable
 private fun SlateSelectionTopBar(
     selectedCount: Int,
+    scopeLabel: String?,
     allSelected: Boolean,
     onToggleSelectAll: () -> Unit,
     onCancelSelection: () -> Unit
@@ -335,6 +364,19 @@ private fun SlateSelectionTopBar(
                     style = MaterialTheme.typography.titleMedium,
                     color = SlateColors.TextStrong
                 )
+                if (scopeLabel != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = scopeLabel,
+                        fontSize = 10.sp,
+                        color = SlateColors.TextMuted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(SlateColors.SurfaceChip)
+                            .border(1.dp, SlateColors.BorderSubtle, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
             }
 
             Box(
@@ -361,9 +403,11 @@ private fun SlateSelectionTopBar(
 
 @Composable
 private fun SlateBatchActionBar(
+    selectionScope: SelectionScope,
     selectedCount: Int,
-    isFavoritesTab: Boolean,
-    onDeleteClick: () -> Unit
+    onSoftDeleteClick: () -> Unit,
+    onRestoreClick: () -> Unit,
+    onPermanentOrFavoriteDeleteClick: () -> Unit
 ) {
     val enabled = selectedCount > 0
     Column(
@@ -382,39 +426,144 @@ private fun SlateBatchActionBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = if (isFavoritesTab) "从收藏夹批量移除" else "批量清理相册照片",
-                fontSize = 12.sp,
-                color = SlateColors.TextMuted
-            )
-
-            Row(
-                modifier = Modifier
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (enabled) SlateColors.SurfaceChip else SlateColors.BgDeep)
-                    .border(
-                        width = 1.dp,
-                        color = if (enabled) SlateColors.Heart.copy(alpha = 0.55f) else SlateColors.BorderSubtle,
-                        shape = RoundedCornerShape(8.dp)
+            when (selectionScope) {
+                SelectionScope.ALBUM_NORMAL -> {
+                    Text(
+                        text = "可随时在「已删除」中恢复",
+                        fontSize = 12.sp,
+                        color = SlateColors.TextMuted
                     )
-                    .slateClickable(enabled = enabled, onClick = onDeleteClick)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.DeleteOutline,
-                    contentDescription = "删除所选",
-                    tint = if (enabled) SlateColors.Heart else SlateColors.TextMuted,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (enabled) "删除 ($selectedCount)" else "删除",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (enabled) SlateColors.TextStrong else SlateColors.TextMuted
-                )
+                    Row(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (enabled) SlateColors.SurfaceChip else SlateColors.BgDeep)
+                            .border(
+                                width = 1.dp,
+                                color = if (enabled) SlateColors.BorderCard else SlateColors.BorderSubtle,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .slateClickable(enabled = enabled, onClick = onSoftDeleteClick)
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "移至已删除",
+                            tint = if (enabled) SlateColors.Heart else SlateColors.TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (enabled) "移至已删除 ($selectedCount)" else "移至已删除",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (enabled) SlateColors.TextStrong else SlateColors.TextMuted
+                        )
+                    }
+                }
+
+                SelectionScope.ALBUM_DELETED -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (enabled) SlateColors.SurfaceSelected else SlateColors.BgDeep)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (enabled) SlateColors.BorderAccentMuted else SlateColors.BorderSubtle,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .slateClickable(enabled = enabled, onClick = onRestoreClick),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.RestoreFromTrash,
+                                contentDescription = "恢复所选",
+                                tint = if (enabled) SlateColors.Accent else SlateColors.TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (enabled) "恢复 ($selectedCount)" else "恢复",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (enabled) SlateColors.Accent else SlateColors.TextMuted
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (enabled) SlateColors.SurfaceChip else SlateColors.BgDeep)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (enabled) SlateColors.Heart.copy(alpha = 0.55f) else SlateColors.BorderSubtle,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .slateClickable(enabled = enabled, onClick = onPermanentOrFavoriteDeleteClick),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "彻底删除所选",
+                                tint = if (enabled) SlateColors.Heart else SlateColors.TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (enabled) "彻底删除 ($selectedCount)" else "彻底删除",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (enabled) SlateColors.TextStrong else SlateColors.TextMuted
+                            )
+                        }
+                    }
+                }
+
+                SelectionScope.FAVORITES -> {
+                    Text(
+                        text = "从收藏夹批量移除",
+                        fontSize = 12.sp,
+                        color = SlateColors.TextMuted
+                    )
+                    Row(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (enabled) SlateColors.SurfaceChip else SlateColors.BgDeep)
+                            .border(
+                                width = 1.dp,
+                                color = if (enabled) SlateColors.Heart.copy(alpha = 0.55f) else SlateColors.BorderSubtle,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .slateClickable(enabled = enabled, onClick = onPermanentOrFavoriteDeleteClick)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "删除所选",
+                            tint = if (enabled) SlateColors.Heart else SlateColors.TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (enabled) "删除 ($selectedCount)" else "删除",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (enabled) SlateColors.TextStrong else SlateColors.TextMuted
+                        )
+                    }
+                }
             }
         }
     }
@@ -459,6 +608,159 @@ private fun ConnectionStatusPill(
 }
 
 @Composable
+private fun AlbumWithDeletedGrid(
+    normalPhotos: List<PhotoItem>,
+    deletedPhotos: List<PhotoItem>,
+    isDeletedExpanded: Boolean,
+    columns: Int,
+    selectionScope: SelectionScope?,
+    selectedPhotoIds: Set<String>,
+    showFilenameFooter: Boolean,
+    onToggleDeletedExpanded: () -> Unit,
+    onNormalPhotoClick: (PhotoItem) -> Unit,
+    onDeletedPhotoClick: (PhotoItem) -> Unit,
+    onEnterSelectionMode: (SelectionScope, String) -> Unit,
+    onTogglePhotoSelection: (String) -> Unit
+) {
+    val isNormalSelecting = selectionScope == SelectionScope.ALBUM_NORMAL
+    val isDeletedSelecting = selectionScope == SelectionScope.ALBUM_DELETED
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns.coerceIn(2, 4)),
+        modifier = Modifier
+            .fillMaxSize()
+            .horizontalSafeCutoutPadding(),
+        contentPadding = PaddingValues(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        if (normalPhotos.isNotEmpty()) {
+            items(items = normalPhotos, key = { "normal_${it.id}" }) { photo ->
+                PhotoGridTile(
+                    photo = photo,
+                    isSelectionMode = isNormalSelecting,
+                    isSelected = isNormalSelecting && (photo.id in selectedPhotoIds),
+                    showFilenameFooter = showFilenameFooter,
+                    showFavoriteQualityTag = false,
+                    onClick = {
+                        when (selectionScope) {
+                            SelectionScope.ALBUM_NORMAL -> onTogglePhotoSelection(photo.id)
+                            SelectionScope.ALBUM_DELETED -> Unit
+                            else -> onNormalPhotoClick(photo)
+                        }
+                    },
+                    onLongClick = {
+                        when (selectionScope) {
+                            null -> onEnterSelectionMode(SelectionScope.ALBUM_NORMAL, photo.id)
+                            SelectionScope.ALBUM_NORMAL -> onTogglePhotoSelection(photo.id)
+                            else -> Unit
+                        }
+                    }
+                )
+            }
+        } else {
+            item(key = "normal_empty_hint", span = { GridItemSpan(maxLineSpan) }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "暂无正常照片",
+                        fontSize = 13.sp,
+                        color = SlateColors.TextMuted
+                    )
+                }
+            }
+        }
+
+        if (deletedPhotos.isNotEmpty()) {
+            item(key = "deleted_section_header", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 10.dp)
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SlateColors.SurfaceCard)
+                        .border(1.dp, SlateColors.BorderCard, RoundedCornerShape(8.dp))
+                        .slateClickable(onClick = onToggleDeletedExpanded)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isDeletedExpanded) {
+                                Icons.Outlined.KeyboardArrowUp
+                            } else {
+                                Icons.Outlined.KeyboardArrowDown
+                            },
+                            contentDescription = if (isDeletedExpanded) "收起已删除" else "展开已删除",
+                            tint = SlateColors.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "已删除",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SlateColors.TextPrimary
+                        )
+                        Text(
+                            text = deletedPhotos.size.toString(),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = SlateColors.TextCode,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(SlateColors.SurfaceChip)
+                                .border(1.dp, SlateColors.BorderSubtle, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    Text(
+                        text = if (isDeletedExpanded) "收起" else "展开",
+                        fontSize = 12.sp,
+                        color = SlateColors.TextMuted
+                    )
+                }
+            }
+
+            if (isDeletedExpanded) {
+                items(items = deletedPhotos, key = { "deleted_${it.id}" }) { photo ->
+                    PhotoGridTile(
+                        photo = photo,
+                        isSelectionMode = isDeletedSelecting,
+                        isSelected = isDeletedSelecting && (photo.id in selectedPhotoIds),
+                        showFilenameFooter = showFilenameFooter,
+                        showFavoriteQualityTag = false,
+                        onClick = {
+                            when (selectionScope) {
+                                SelectionScope.ALBUM_DELETED -> onTogglePhotoSelection(photo.id)
+                                SelectionScope.ALBUM_NORMAL -> Unit
+                                else -> onDeletedPhotoClick(photo)
+                            }
+                        },
+                        onLongClick = {
+                            when (selectionScope) {
+                                null -> onEnterSelectionMode(SelectionScope.ALBUM_DELETED, photo.id)
+                                SelectionScope.ALBUM_DELETED -> onTogglePhotoSelection(photo.id)
+                                else -> Unit
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PhotoGrid(
     photos: List<PhotoItem>,
     columns: Int,
@@ -470,9 +772,6 @@ private fun PhotoGrid(
     onEnterSelectionMode: (String) -> Unit,
     onTogglePhotoSelection: (String) -> Unit
 ) {
-    val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
-
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns.coerceIn(2, 4)),
         modifier = Modifier
@@ -483,154 +782,185 @@ private fun PhotoGrid(
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         items(items = photos, key = { it.id }) { photo ->
-            val displayPath = photo.thumbnailPath ?: photo.originalPath
             val isSelected = isSelectionMode && (photo.id in selectedPhotoIds)
+            PhotoGridTile(
+                photo = photo,
+                isSelectionMode = isSelectionMode,
+                isSelected = isSelected,
+                showFilenameFooter = showFilenameFooter,
+                showFavoriteQualityTag = showFavoriteQualityTag,
+                onClick = {
+                    if (isSelectionMode) {
+                        onTogglePhotoSelection(photo.id)
+                    } else {
+                        onPhotoClick(photo)
+                    }
+                },
+                onLongClick = {
+                    if (!isSelectionMode) {
+                        onEnterSelectionMode(photo.id)
+                    } else {
+                        onTogglePhotoSelection(photo.id)
+                    }
+                }
+            )
+        }
+    }
+}
 
+@Composable
+private fun PhotoGridTile(
+    photo: PhotoItem,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    showFilenameFooter: Boolean,
+    showFavoriteQualityTag: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val displayFile = remember(photo.id, photo.thumbnailPath, photo.originalPath, photo.originalStatus) {
+        listOfNotNull(photo.thumbnailPath, photo.originalPath)
+            .map(::File)
+            .firstOrNull { CacheQuotaManager.isValidJpegFile(it) }
+    }
+
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .background(SlateColors.BgDeep)
+            .border(
+                width = if (isSelected) 2.dp else 0.5.dp,
+                color = if (isSelected) SlateColors.Accent else SlateColors.BorderSubtle
+            )
+            .slateCombinedClickable(
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+                onClick = onClick
+            )
+    ) {
+        if (displayFile != null) {
+            val cacheKey = "${photo.id}_${displayFile.name}_${displayFile.length()}_${displayFile.lastModified()}"
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(displayFile)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
+                    .crossfade(120)
+                    .build(),
+                contentDescription = photo.fileName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (isSelected) {
             Box(
                 modifier = Modifier
-                    .aspectRatio(1f)
-                    .background(SlateColors.BgDeep)
+                    .fillMaxSize()
+                    .background(SlateColors.BgDeep.copy(alpha = 0.32f))
+            )
+        }
+
+        if (isSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) SlateColors.Accent else SlateColors.BgDeep.copy(alpha = 0.58f)
+                    )
                     .border(
-                        width = if (isSelected) 2.dp else 0.5.dp,
-                        color = if (isSelected) SlateColors.Accent else SlateColors.BorderSubtle
-                    )
-                    .slateCombinedClickable(
-                        onLongClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (!isSelectionMode) {
-                                onEnterSelectionMode(photo.id)
-                            } else {
-                                onTogglePhotoSelection(photo.id)
-                            }
-                        },
-                        onClick = {
-                            if (isSelectionMode) {
-                                onTogglePhotoSelection(photo.id)
-                            } else {
-                                onPhotoClick(photo)
-                            }
-                        }
-                    )
+                        width = 1.5.dp,
+                        color = if (isSelected) SlateColors.Accent else SlateColors.TextStrong.copy(alpha = 0.72f),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
             ) {
-                if (displayPath != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(File(displayPath))
-                            .crossfade(120)
-                            .build(),
-                        contentDescription = photo.fileName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
                 if (isSelected) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(SlateColors.BgDeep.copy(alpha = 0.32f))
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "已选中",
+                        tint = SlateColors.BgDeep,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
+            }
+        }
 
-                // Top-left selection checkmark ring in batch selection mode
-                if (isSelectionMode) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isSelected) SlateColors.Accent else SlateColors.BgDeep.copy(alpha = 0.58f)
-                            )
-                            .border(
-                                width = 1.5.dp,
-                                color = if (isSelected) SlateColors.Accent else SlateColors.TextStrong.copy(alpha = 0.72f),
-                                shape = CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Filled.Check,
-                                contentDescription = "已选中",
-                                tint = SlateColors.BgDeep,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
+        if (photo.isFavorite) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(SlateColors.BgDeep.copy(alpha = 0.76f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Favorite,
+                    contentDescription = "已收藏",
+                    tint = SlateColors.Heart,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        } else if (photo.originalStatus == OriginalStatus.READY) {
+            Text(
+                text = "HD",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                color = SlateColors.TextCode,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(SlateColors.BgDeep.copy(alpha = 0.78f))
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
 
-                if (photo.isFavorite) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(SlateColors.BgDeep.copy(alpha = 0.76f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Favorite,
-                            contentDescription = "已收藏",
-                            tint = SlateColors.Heart,
-                            modifier = Modifier.size(12.dp)
+        if (showFilenameFooter) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, SlateColors.BgDeep.copy(alpha = 0.88f))
                         )
-                    }
-                } else if (photo.originalStatus == OriginalStatus.READY) {
+                    )
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = photo.fileName,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = SlateColors.TextCode,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (showFavoriteQualityTag) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    val isOrig = photo.favoriteQuality == FavoriteQuality.ORIGINAL
                     Text(
-                        text = "HD",
+                        text = if (isOrig) "ORIG" else "PREV",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.sp,
-                        color = SlateColors.TextCode,
+                        color = if (isOrig) SlateColors.Accent else SlateColors.TextMuted,
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(SlateColors.BgDeep.copy(alpha = 0.78f))
+                            .background(SlateColors.SurfaceChip.copy(alpha = 0.9f))
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     )
-                }
-
-                if (showFilenameFooter) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, SlateColors.BgDeep.copy(alpha = 0.88f))
-                                )
-                            )
-                            .padding(horizontal = 6.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = photo.fileName,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            color = SlateColors.TextCode,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (showFavoriteQualityTag) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                            val isOrig = photo.favoriteQuality == FavoriteQuality.ORIGINAL
-                            Text(
-                                text = if (isOrig) "ORIG" else "PREV",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp,
-                                color = if (isOrig) SlateColors.Accent else SlateColors.TextMuted,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(SlateColors.SurfaceChip.copy(alpha = 0.9f))
-                                    .padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
                 }
             }
         }
